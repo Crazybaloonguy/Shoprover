@@ -3,7 +3,7 @@
 # Ordner des Skripts = Repo-Root
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WS="$REPO_DIR/ros2_ws"
-CONFIG="$WS/src/hoverboard_ros2_control/hoverboard_demo_bringup/config"
+CONFIG="$REPO_DIR/config"
 
 # ROS-Umgebung laden
 if [ -n "$1" ]; then
@@ -41,7 +41,7 @@ sleep 5
 #    params_file:="$CONFIG/nav2.yaml" &
 
 ros2 launch nav2_bringup bringup_launch.py use_sim_time:=false slam:=False \
-  params_file:="$CONFIG/nav2_amcl.yaml" \
+  params_file:="$CONFIG/nav2_a.yaml" \
   map:=/home/shoprover/Desktop/map2/shoprover.yaml &
 
 wait
