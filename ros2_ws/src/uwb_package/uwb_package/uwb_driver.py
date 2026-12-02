@@ -159,11 +159,13 @@ class _Anchor:
     run on the IRQ thread, with this device selected and port.lock held
     (dwt_isr has already cleared the event).
 
-    A DW3000's receiver is off after every frame, also after one for another
-    anchor, so every device hears a frame but must listen again right after
-    it -- done here in the callback, so no frame (e.g. the next anchor's
-    POLL) finds the receivers off. A POLL is answered right here too, since
-    the response has to go out at a fixed time after it.
+    Each DW3000 filters frames in hardware (set up in register()): a frame
+    for another anchor is dropped by the chip without an interrupt and its
+    receiver stays on. Otherwise all three devices would interrupt on every
+    frame and the last one handled would still be deaf when the tag's next
+    POLL (1 ms later) arrives. A frame that is taken turns the receiver off,
+    so the callback turns it on again. A POLL is answered right here too,
+    since the response has to go out at a fixed time after it.
     """
 
     def __init__(self, index):
@@ -209,6 +211,12 @@ class _Anchor:
 
     def on_rx_fail(self, cb):
         """Receive timeout or error."""
+        # A frame for another anchor, dropped by the frame filter, leaves only
+        # ARFE set: no interrupt of its own, but dwt_isr reports it with the next
+        # one. The DW3000 already listens again (RXAUTR), so it is no failure.
+        if not cb.status & ((_R.SYS_STATUS_ALL_RX_ERR & ~_R.SYS_STATUS_ARFE_BIT_MASK) |
+                            _R.SYS_STATUS_ALL_RX_TO):
+            return
         if self.state == _FINAL:
             self._finish_range(None)
         else:
@@ -238,6 +246,14 @@ def register(index, addr, stop, ack_timeout=0.2, retry=0.5):
     """
     anchor = _anchors[index]
     anchor.registered.clear()
+    with _device(index):
+        # Frame filter: from now on the DW3000 itself drops frames for the
+        # other anchors (no interrupt, receiver stays on thanks to RXAUTR);
+        # only frames to `addr` or to BROADCAST reach the callbacks.
+        _dwt.dwt_setpanid(_cu.PAN_ID)
+        _dwt.dwt_setaddress16(addr)
+        _dwt.dwt_configureframefilter(_R.DWT_FF_ENABLE_802_15_4, _R.DWT_FF_DATA_EN)
+        _dwt.dwt_setrxautoreenable(True)
     while not stop.is_set():
         with _device(index):
             anchor.addr = addr

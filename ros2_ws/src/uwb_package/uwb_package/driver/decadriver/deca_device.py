@@ -830,6 +830,47 @@ def dwt_setrxtimeout(time_uus: int):
         dwt_and16bitoffsetreg(R.SYS_CFG_ID, 0, (~R.SYS_CFG_RXWTOE_BIT_MASK) & 0xFFFF)
 
 
+def dwt_setrxautoreenable(enable: bool):
+    """
+    Turn the receiver back on by itself after a receive error or a frame
+    rejected by the frame filter (SYS_CFG RXAUTR). A good frame still turns
+    it off, as before.
+    """
+    if enable:
+        dwt_or16bitoffsetreg(R.SYS_CFG_ID, 0, R.SYS_CFG_RXAUTR_BIT_MASK)
+    else:
+        dwt_and16bitoffsetreg(R.SYS_CFG_ID, 0, (~R.SYS_CFG_RXAUTR_BIT_MASK) & 0xFFFF)
+
+
+# ===========================================================================
+# Frame filtering -- ported from dwt_configureframefilter / dwt_setpanid /
+# dwt_setaddress16
+# ===========================================================================
+def dwt_configureframefilter(enabletype: int, filtermode: int):
+    """
+    DWT_FF_ENABLE_802_15_4: accept only IEEE 802.15.4 frames of the types in
+    `filtermode` (DWT_FF_DATA_EN, ...) addressed to this device's PAN ID and
+    short address (dwt_setpanid / dwt_setaddress16) or to broadcast; other
+    frames are dropped by the DW3000 itself. DWT_FF_DISABLE: accept all.
+    """
+    if enabletype == R.DWT_FF_ENABLE_802_15_4:
+        dwt_or16bitoffsetreg(R.SYS_CFG_ID, 0, R.SYS_CFG_FFEN_BIT_MASK)
+        dwt_write16bitoffsetreg(R.ADR_FILT_CFG_ID, 0, filtermode)
+    else:
+        dwt_write16bitoffsetreg(R.ADR_FILT_CFG_ID, 0, 0)
+        dwt_and16bitoffsetreg(R.SYS_CFG_ID, 0, (~R.SYS_CFG_FFEN_BIT_MASK) & 0xFFFF)
+
+
+def dwt_setpanid(panID: int):
+    """PAN ID the frame filter accepts (destination PAN ID of a frame)."""
+    dwt_write16bitoffsetreg(R.PANADR_ID, 2, panID)
+
+
+def dwt_setaddress16(shortAddress: int):
+    """Short (16-bit) address the frame filter accepts (destination address of a frame)."""
+    dwt_write16bitoffsetreg(R.PANADR_ID, 0, shortAddress)
+
+
 # ===========================================================================
 # Interrupts: callbacks, enable mask, and the interrupt service routine
 # ===========================================================================

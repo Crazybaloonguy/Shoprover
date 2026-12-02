@@ -82,6 +82,10 @@ Note: Nachrichtenformat (`commmunication_utils.py`), Handshake (`handshake.py`) 
    steigende Flanke kommt, und arbeitet erst dann das Ereignis ab. Ohne angeschlossene IRQ-Leitungen
    empfängt der Node nichts.
 
+   Note: Jedes Modul filtert Frames in Hardware (PAN-ID 0xDECA + eigene Anchor-Adresse): Frames für die
+   anderen Anchors verwirft der DW3000 selbst, ohne Interrupt, und sein Empfänger bleibt an. So hört jedes
+   Modul sofort den nächsten POLL, auch wenn der Pi gerade ein anderes Modul bedient.
+
    Note: GPIO-Nummer und Pin-Nummer nicht verwechseln: GPIO25 ist Pin 22, Pin 25 ist GND.
 
    Andere Verkabelung: `PINS` in `uwb_package/driver/dw_platform/port.py` anpassen.

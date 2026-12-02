@@ -409,6 +409,17 @@ ACK_RESP_ID = 0x10008
 ACK_RESP_W4R_TIM_BIT_MASK = 0xFFFFF
 RX_FWTO_ID = 0x34
 SYS_CFG_RXWTOE_BIT_MASK = 0x200
+SYS_CFG_RXAUTR_BIT_MASK = 0x400     # receiver auto re-enable after RX error / rejected frame
+
+# --- frame filtering (dwt_configureframefilter, dwt_setpanid, dwt_setaddress16) ---
+PANADR_ID = _reg(GEN_CFG_FILE_ID, 0x0C)     # bits 15:0 short address, 31:16 PAN ID
+ADR_FILT_CFG_ID = _reg(GEN_CFG_FILE_ID, 0x14)
+DWT_FF_DISABLE = 0
+DWT_FF_ENABLE_802_15_4 = 2
+DWT_FF_BEACON_EN = 0x001
+DWT_FF_DATA_EN = 0x002
+DWT_FF_ACK_EN = 0x004
+DWT_FF_MAC_EN = 0x008
 SYS_STATUS_RXFTO_BIT_MASK = 0x00020000
 
 # deca_vals.h: RX timeout events (frame-wait timeout | preamble-detect timeout)
