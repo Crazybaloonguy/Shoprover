@@ -21,7 +21,7 @@ def generate_launch_description():
                 # driver/dw_platform/port.py (GPIO8, GPIO7, GPIO16). The tag
                 # must wait for as many anchors.
                 'anchor_addresses': [1, 2, 3],
-                'anchor_positions': [0.45, 0.0,   -0.5, 0.5,   -0.5, -0.5],   # x0,y0, x1,y1, x2,y2
+                'anchor_positions': [0.52, 0.255,   0.52, -0.255,   -0.52, 0.18],   # x0,y0, x1,y1, x2,y2
                 # Goal for Nav2 (follow_point.xml): fixed frame and topic.
                 # map = global frame of Nav2 with AMCL (start.sh).
                 'goal_frame': 'map',
