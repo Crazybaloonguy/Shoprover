@@ -23,8 +23,13 @@ def generate_launch_description():
                 'anchor_addresses': [1, 2, 3],
                 'anchor_positions': [0.45, 0.0,   -0.5, 0.5,   -0.5, -0.5],   # x0,y0, x1,y1, x2,y2
                 # Goal for Nav2 (follow_point.xml): fixed frame and topic.
-                'goal_frame': 'odom',
+                # map = global frame of Nav2 with AMCL (start.sh).
+                'goal_frame': 'map',
                 'goal_topic': 'goal_update',
+                # Start NavigateToPose with follow_point.xml by itself;
+                # navigation_bt: other behavior tree, empty = follow_point.xml.
+                'start_navigation': True,
+                'navigation_bt': '',
                 # Seconds between two goals; the filter runs on every round
                 # in between (~10 rounds at 20 rounds/s).
                 'publish_period': 0.5,

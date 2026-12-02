@@ -140,7 +140,7 @@ ros2 topic echo /goal_update
 |---|---|---|
 | `uwb/status` | `std_msgs/String` | Zustand, z. B. `anchor 0x0001: registered at tag 0x0100`, `ready: …`, `error: …` |
 | `uwb/anchors` | `std_msgs/UInt16MultiArray` | Adressen der beim Tag registrierten Anchors |
-| `goal_update` | `geometry_msgs/PoseStamped` | Position des Tags im festen Frame `goal_frame` (Standard `odom`): jede gemessene Position wird sofort per TF mit der aktuellen Pose des Fahrzeugs umgerechnet, dann in diesem Frame mit einem durchlaufenden Kalman-Filter geglättet; gesendet wird alle `publish_period` (0,5 s), also mit allen Runden seitdem (~10 bei 20 Runden/s). Orientierung zeigt vom Fahrzeug zum Tag. Ziel für Nav2 (siehe unten). Fehlt die Transformation, wird der Punkt verworfen und eine Warnung ausgegeben |
+| `goal_update` | `geometry_msgs/PoseStamped` | Position des Tags im festen Frame `goal_frame` (Standard `map`): jede gemessene Position wird sofort per TF mit der aktuellen Pose des Fahrzeugs umgerechnet, dann in diesem Frame mit einem durchlaufenden Kalman-Filter geglättet; gesendet wird alle `publish_period` (0,5 s), also mit allen Runden seitdem (~10 bei 20 Runden/s). Orientierung zeigt vom Fahrzeug zum Tag. Ziel für Nav2 (siehe unten). Fehlt die Transformation, wird der Punkt verworfen und eine Warnung ausgegeben |
 
 `uwb/status` und `uwb/anchors` behalten den letzten Wert (transient local), auch später gestartete Nodes bekommen ihn.
 
@@ -152,7 +152,7 @@ Abstände haben deshalb einen konstanten Fehler.
 | Parameter | Standard | Bedeutung |
 |---|---|---|
 | `anchor_addresses` | `[1, 2, 3]` (Launch-File) | Adressen der Anchors, eine pro Modul in der Reihenfolge der CSn-Pins: die erste gehört zu Modul 0 (GPIO8), die zweite zu Modul 1 (GPIO7), die dritte zu Modul 2 (GPIO16) |
-| `goal_frame` | `odom` | fester Frame, in dem das Ziel für Nav2 gesendet wird (`odom` oder `map`) |
+| `goal_frame` | `map` | fester Frame, in dem das Ziel für Nav2 gesendet wird (globaler Frame von Nav2) |
 | `goal_topic` | `goal_update` | Topic des Ziels für Nav2 |
 | `publish_period` | `0.5` | Sekunden zwischen zwei Zielen auf `goal_topic`; der Filter läuft dazwischen bei jeder Runde mit |
 | `anchor_positions` | siehe Launch-File | Position jedes Anchors in m relativ zum Fahrzeug als flache Liste `[x0, y0, x1, y1, …]`, gleiche Reihenfolge wie `anchor_addresses`; alle Werte als Float (`0.0`, nicht `0`) |
@@ -182,18 +182,35 @@ python3 -m uwb_package.examples.ex_05a_ds_twr_initiator     # Initiator, Gegense
 ---
 ## Nav2: dem Tag folgen
 
-Der Node sendet das Ziel auf `goal_update`. Darauf hört der `GoalUpdater` im Behavior Tree
-`follow_point.xml` von Nav2: Er ersetzt das Ziel der laufenden Navigation durch den neuesten Punkt, ohne
-die Navigation neu zu starten. Der Roboter plant regelmäßig neu (`RateController`, Standard 1 Hz) und
-hält etwa 1 m vor dem Tag an (`TruncatePath`). Die Navigation läuft weiter, bis sie abgebrochen wird.
+Der Node startet die Navigation selbst: Mit dem ersten Ziel schickt er ein `NavigateToPose` an Nav2, mit dem
+Behavior Tree `follow_point.xml` von Nav2 (Feld `behavior_tree` im Goal, an der Nav2-Konfiguration muss nichts
+geändert werden). Danach sendet er jedes neue Ziel auf `goal_update`. Darauf hört der `GoalUpdater` in
+`follow_point.xml`: Er ersetzt das Ziel der laufenden Navigation durch den neuesten Punkt, ohne die Navigation
+neu zu starten. Der Roboter plant jede Sekunde neu (`RateController`) und hält etwa 1 m vor dem Tag an
+(`TruncatePath`).
 
-Die Navigation einmal mit diesem Behavior Tree starten:
+Bricht Nav2 die Navigation ab oder lehnt sie ab, startet der Node sie mit dem nächsten Ziel neu (frühestens
+nach 2 s). Beim Beenden des Nodes (`Strg+C`) bricht er die Navigation ab, der Rover bleibt stehen.
 
-```bash
-ros2 action send_goal /navigate_to_pose nav2_msgs/action/NavigateToPose   "{pose: {header: {frame_id: odom}, pose: {orientation: {w: 1.0}}},
-    behavior_tree: '/opt/ros/$ROS_DISTRO/share/nav2_bt_navigator/behavior_trees/follow_point.xml'}"
+Voraussetzungen:
+
+1. Nav2 mit AMCL und Karte läuft (`start.sh`).
+2. Die Startpose ist gesetzt (RViz: „2D Pose Estimate“), damit die TF `map` -> `base_link` existiert. Sonst
+   verwirft der Node die Punkte (`no transform base_link -> map`).
+
+Im Log:
+
+```
+[uwb_node]: starting navigation to the tag (2.10, 0.40) in map
+[uwb_node]: navigation started (follow_point.xml)
 ```
 
-Note: `goal_frame` muss ein Frame sein, in den Nav2 transformieren kann (TF `goal_frame` -> `base_link`
-muss existieren), sonst sendet der Node kein Ziel.
+Prüfen: `ros2 topic info /goal_update -v` muss einen Subscriber (`bt_navigator`) zeigen.
+
+| Parameter | Standard | Bedeutung |
+|---|---|---|
+| `start_navigation` | `true` | Navigation selbst starten; `false`: nur auf `goal_update` senden |
+| `navigation_bt` | leer | anderer Behavior Tree statt `follow_point.xml` (absoluter Pfad) |
+
+Note: `goal_frame` muss der globale Frame von Nav2 sein (`map`, siehe `global_frame` in der Nav2-Konfiguration).
 

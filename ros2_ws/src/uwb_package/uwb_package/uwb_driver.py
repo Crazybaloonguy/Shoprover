@@ -204,7 +204,7 @@ class _Anchor:
                     self._range_tag = src
                     self.state = _FINAL     # next interrupt: FINAL, timeout or error
                     return
-                _events.put(('range', self.index, src, None))
+                _events.put(('range', self.index, src, None, 'response too late'))
             else:
                 _events.put(('msg', self.index, msg))
         self._listen()
@@ -218,13 +218,20 @@ class _Anchor:
                             _R.SYS_STATUS_ALL_RX_TO):
             return
         if self.state == _FINAL:
-            self._finish_range(None)
+            if cb.status & _R.SYS_STATUS_ALL_RX_TO:
+                why = 'no FINAL (RX timeout, status 0x%08X)' % cb.status
+            else:
+                why = 'RX error (status 0x%08X)' % cb.status
+            self._finish_range(None, why)
         else:
             self._listen()
 
-    def _finish_range(self, msg):
+    def _finish_range(self, msg, why=None):
         distance = _ranging.respond_finish(msg, self._range_tag, self._poll_rx_ts)
-        _events.put(('range', self.index, self._range_tag, distance))
+        if distance is None and why is None:
+            why = ('unreadable frame instead of FINAL' if msg is None else
+                   'got code 0x%02X from 0x%04X instead of FINAL' % (msg[0], msg[1]))
+        _events.put(('range', self.index, self._range_tag, distance, why))
         self.state = _LISTEN
         self._listen()
 
@@ -281,9 +288,9 @@ def receive_event():
     Every device hears every frame, but only the addressed one takes it.
     Returns one of
 
-        ('range', device, tag_addr, distance)   the tag ranged this anchor;
+        ('range', device, tag_addr, distance, why)   the tag ranged this anchor;
                                                 distance in m, None if the
-                                                exchange failed
+                                                exchange failed (why: the reason)
         ('msg', device, (code, src, dest, payload))   any other message for
                                                 this anchor (or BROADCAST)
 

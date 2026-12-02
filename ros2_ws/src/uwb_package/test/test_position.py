@@ -60,7 +60,7 @@ def make_node(anchors=ANCHORS):
     node = UwbNode.__new__(UwbNode)     # skip __init__: no ROS, no hardware
     node.positions = list(anchors)
     node._h2, node._height_rounds = 0.0, 0                   # set in __init__
-    node._kf_pos, node._kf_var, node._kf_time = None, 0.0, 0.0
+    node._kf_pos, node._kf_var, node._kf_time, node._kf_drops = None, 0.0, 0.0, 0
     node.get_logger = lambda: types.SimpleNamespace(info=lambda *a: None)
     return node
 
@@ -178,6 +178,32 @@ class TestKalman(unittest.TestCase):
         x, y = node.kalman((3.0, 1.0), 20 * DT + 30.0)
         self.assertGreater(x, 2.9)
         self.assertGreater(y, 0.95)
+
+    def test_outlier_is_dropped(self):
+        # one point kilometres away (bad distance) must not move the estimate
+        node = make_node()
+        run_filter(node, [(1.0, 1.0)] * 20)
+        x, y = node.kalman((3.5e10, 6.6e10), 20 * DT)
+        self.assertAlmostEqual(x, 1.0)
+        self.assertAlmostEqual(y, 1.0)
+
+    def test_starts_over_after_many_outliers(self):
+        # the tag really is somewhere else: after GATE_MAX_DROPS points there the filter follows
+        node = make_node()
+        run_filter(node, [(0.0, 0.0)] * 20)
+        for i in range(UwbNode.GATE_MAX_DROPS):
+            x, y = node.kalman((10.0, 0.0), (20 + i) * DT)
+        self.assertAlmostEqual(x, 10.0)
+
+
+class TestHeightOutlier(unittest.TestCase):
+
+    def test_bad_round_does_not_spoil_the_height(self):
+        node = make_node()
+        for _ in range(30):
+            node.get_coordinates(distances_to(1.5, 0.5, h=0.8))
+        node.get_coordinates([2.0e7, 1.7, 2.0])              # one broken distance
+        self.assertAlmostEqual(math.sqrt(node._h2), 0.8, places=2)
 
 
 class TestTrilaterationAndFilter(unittest.TestCase):

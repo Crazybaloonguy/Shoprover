@@ -23,10 +23,14 @@ Parameters:
                     (default [1])
   anchor_positions  x/y of each anchor in m relative to the vehicle, flat:
                     [x0, y0, x1, y1, ...], same order as anchor_addresses
-  goal_frame        fixed frame the goal for Nav2 is published in (default odom)
+  goal_frame        fixed frame the goal for Nav2 is published in (default map,
+                    the global frame of Nav2 with AMCL)
   goal_topic        topic of the goal for Nav2 (default goal_update, the topic
                     the GoalUpdater in Nav2's follow_point.xml listens on)
   publish_period    s between two goals on goal_topic (default 0.5)
+  start_navigation  start NavigateToPose with the first goal (default true)
+  navigation_bt     behavior tree for NavigateToPose (default empty = Nav2's
+                    follow_point.xml)
 """
 
 import math
@@ -50,24 +54,35 @@ class UwbNode(Node):
     HEIGHT_ALPHA = 0.02     # weight of a new round in the running average of the tag's height
     HEIGHT_MIN_ROUNDS = 20  # rounds before the estimated height is used
     FIT_ITERATIONS = 10     # max. Gauss-Newton steps in _fit_with_height
+    DISTANCE_MIN = -0.5     # m, plausible distances; outside -> measurement dropped (a broken
+    DISTANCE_MAX = 30.0     # exchange can give e.g. 2e7 m, see _handle_events)
+    HEIGHT_MAX = 3.0        # m, rounds whose height^2 is beyond +-HEIGHT_MAX^2 do not count for the height
+    GATE_DIST = 3.0         # m, a point further than this from the filtered position ...
+    GATE_SPEED = 2.0        # m/s ... plus this times the time since the last point is dropped
+    GATE_MAX_DROPS = 10     # after this many dropped points in a row the filter starts over
 
     def __init__(self):
         super().__init__('uwb_node')
         self.declare_parameter('anchor_addresses', [1])
         self.declare_parameter('anchor_positions', [0.0, 0.0])
-        self.declare_parameter('goal_frame', 'odom')
+        self.declare_parameter('goal_frame', 'map')
         self.declare_parameter('goal_topic', 'goal_update')
         self.declare_parameter('publish_period', 0.5)
+        self.declare_parameter('start_navigation', True)
+        self.declare_parameter('navigation_bt', '')
         self._publish_period = float(self.get_parameter('publish_period').value)
 
         self.uwb_publisher = UwbPublisher(self,
                                           goal_frame=self.get_parameter('goal_frame').value,
-                                          goal_topic=self.get_parameter('goal_topic').value)
+                                          goal_topic=self.get_parameter('goal_topic').value,
+                                          start_navigation=self.get_parameter('start_navigation').value,
+                                          navigation_bt=self.get_parameter('navigation_bt').value)
         self._h2 = 0.0              # estimated (height of the tag above the anchors)^2, m^2
         self._height_rounds = 0
         self._kf_pos = None         # Kalman filter: estimated (x, y) in goal_frame, None = no point yet
         self._kf_var = 0.0          # its variance, m^2 (the same for x and y)
         self._kf_time = 0.0         # time of the last point, s (time.monotonic)
+        self._kf_drops = 0          # outliers dropped in a row (see kalman)
         self._stop = threading.Event()
         self._worker = threading.Thread(target=self._run, daemon=True)
         self._worker.start()
@@ -134,10 +149,17 @@ class UwbNode(Node):
                         ranging.POLL_RX_TO_RESP_TX_DLY_UUS * 512 / 499.2, sends, late))
                 t_stats, rounds = now, 0
             if event[0] == 'range':
-                _, device, tag_addr, distance = event
+                _, device, tag_addr, distance, why = event
                 if distance is None:
-                    self.get_logger().warning('anchor 0x%04X (DW3000 %d): ranging with tag 0x%04X failed'
-                                              % (anchors[device], device, tag_addr))
+                    self.get_logger().warning('anchor 0x%04X (DW3000 %d): ranging with tag 0x%04X failed: %s'
+                                              % (anchors[device], device, tag_addr, why))
+                    continue
+                if not self.DISTANCE_MIN <= distance <= self.DISTANCE_MAX:
+                    # e.g. a wrong timestamp: one bad distance would throw the
+                    # position (and the filter) off by kilometres
+                    self.get_logger().warning('anchor 0x%04X (DW3000 %d): implausible distance %.3g m, dropped'
+                                              % (anchors[device], device, distance),
+                                              throttle_duration_sec=1.0)
                     continue
                 distances[device] = distance
                 # debug only (about 30 lines/s): --ros-args --log-level uwb_node:=debug
@@ -165,6 +187,7 @@ class UwbNode(Node):
         self._stop.set()
         uwb_driver.cancel_receive()     # wake the worker if it waits in receive_event()
         self._worker.join(timeout=2.0)
+        self.uwb_publisher.cancel_navigation()      # rover stops when the node ends
         uwb_driver.shutdown()
         super().destroy_node()
 
@@ -192,14 +215,17 @@ class UwbNode(Node):
         h2 = sum(d * d - (pos[0] - xi) ** 2 - (pos[1] - yi) ** 2
                  for (xi, yi), d in zip(self.positions, distances)) / len(distances)
         # noise can make h2 negative; it is averaged as is (clipping each round
-        # would bias the average upwards) and only clipped where it is used
-        self._height_rounds += 1
-        if self._height_rounds == 1:
-            self._h2 = h2
-        else:                      # running average, slowly follows changes
-            alpha = max(1.0 / self._height_rounds, self.HEIGHT_ALPHA)
-            self._h2 += alpha * (h2 - self._h2)
-        if self._height_rounds % 50 == 0:
+        # would bias the average upwards) and only clipped where it is used.
+        # A round with an impossible height (bad distance) would spoil the
+        # average for many rounds, so it does not count.
+        if abs(h2) <= self.HEIGHT_MAX ** 2:
+            self._height_rounds += 1
+            if self._height_rounds == 1:
+                self._h2 = h2
+            else:                      # running average, slowly follows changes
+                alpha = max(1.0 / self._height_rounds, self.HEIGHT_ALPHA)
+                self._h2 += alpha * (h2 - self._h2)
+        if self._height_rounds and self._height_rounds % 50 == 0:
             self.get_logger().info('estimated height of the tag above the anchors: %.2f m'
                                    % math.sqrt(max(self._h2, 0.0)))
         if self._height_rounds < self.HEIGHT_MIN_ROUNDS:
@@ -255,8 +281,21 @@ class UwbNode(Node):
         Each point is a measurement with noise KALMAN_R. x and y are filtered
         separately; with the same R and Q they share one variance.
 
+        A point too far from the filtered position (GATE_DIST + GATE_SPEED * time
+        since the last point) is an outlier and dropped; after GATE_MAX_DROPS in
+        a row the filter starts over at the new point (it was the filter that
+        was wrong, e.g. after a bad start).
+
         point: (x, y) just measured, t: its time in s -> filtered (x, y)
         """
+        if self._kf_pos is not None:
+            jump = math.hypot(point[0] - self._kf_pos[0], point[1] - self._kf_pos[1])
+            if jump > self.GATE_DIST + self.GATE_SPEED * max(t - self._kf_time, 0.0):
+                self._kf_drops += 1
+                if self._kf_drops < self.GATE_MAX_DROPS:
+                    return self._kf_pos   # outlier: keep the estimate, time of the last good point
+                self._kf_pos = None       # too many in a row: start over
+        self._kf_drops = 0
         if self._kf_pos is None:          # start at the first measurement ...
             self._kf_pos, self._kf_var = point, self.KALMAN_R   # ... as uncertain as any
         else:
