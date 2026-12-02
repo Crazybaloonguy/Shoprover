@@ -25,18 +25,25 @@ Hardware/OS notes:
   - SPI goes through the kernel's spidev driver (/dev/spidev0.0). Chip
     select is a plain GPIO driven by this driver around every transaction,
     (see "cs" in PINS for why not the kernel's CE0/CE1).
-  - GPIO goes through lgpio (/dev/gpiochip0). IRQ edges are delivered on
-    lgpio's callback *thread*, not as a MicroPython soft IRQ, so a
-    re-entrant lock (`port.lock`) keeps SPI transactions atomic and stops
-    the ISR from interleaving with one.
+  - GPIO goes through lgpio (/dev/gpiochip0), except the IRQ lines.
+  - IRQ lines (one per device) are requested directly from the kernel's GPIO
+    character device (uAPI v2) with rising-edge detection. A thread sleeps
+    in select() on the line request until the kernel reports an edge: no
+    status register or pin is read in a loop to find out whether something
+    happened. The handler runs on that thread, so a re-entrant lock
+    (`port.lock`) keeps SPI transactions atomic and stops the ISR from
+    interleaving with one.
 """
 
 import atexit
+import fcntl
 import os
+import select
+import struct
 import tempfile
 import threading
 
-# lgpio creates its notification pipes (.lgd-nfy*) for IRQ callbacks in its
+# lgpio creates its notification pipes (.lgd-nfy*) on import, in its
 # working directory, which defaults to the current directory: that fails in
 # read-only directories and leaves root-owned files behind under sudo.
 os.environ.setdefault("LG_WD", tempfile.gettempdir())
@@ -56,8 +63,10 @@ from .. import utime as time
 #                 GPIO7  (pin 26)   device 1
 #                 GPIO16 (pin 36)   device 2
 #   RSTn      ->  GPIO25 (pin 22)   all devices
-#   IRQ, WAKEUP: not wired (the driver polls the status register). If wired,
-#   only for a single device: the IRQ handler does not switch devices.
+#   IRQ       ->  GPIO5  (pin 29)   device 0
+#                 GPIO6  (pin 31)   device 1
+#                 GPIO13 (pin 33)   device 2
+#   WAKEUP: not wired.
 #
 # Chip select: on some kernels (seen on Ubuntu) the SPI driver does not
 # release CE0 between back-to-back transfers, so the DW3000 sees one endless
@@ -71,7 +80,7 @@ PINS = {
     "cs":       [8, 7, 16], # DW3000 CSn per device (index = device), driven by hand
     "gpiochip": 0,          # Pi 4 header GPIOs are on /dev/gpiochip0
     "rst":      25,         # DW3000 RSTn, shared -- open-drain (by hand), active low
-    "irq":      None,       # DW3000 IRQ -> host (None = not wired)
+    "irq":      [5, 6, 13], # DW3000 IRQ -> host, per device like "cs" (None = not wired)
     "wakeup":   None,       # DW3000 WAKEUP (None = not wired)
 }
 
@@ -84,6 +93,36 @@ SPI_FAST_HZ = 16_000_000
 
 # Safety valve for the interrupt servicing loop (see Port.service_irq).
 _ISR_MAX_PASSES = 16
+
+# Kernel GPIO character device, uAPI v2 (linux/gpio.h), for the IRQ lines.
+_GPIO_V2_GET_LINE_IOCTL = 0xC250B407         # _IOWR(0xB4, 0x07, struct gpio_v2_line_request)
+_GPIO_V2_LINE_GET_VALUES_IOCTL = 0xC010B40E  # _IOWR(0xB4, 0x0E, struct gpio_v2_line_values)
+_GPIO_V2_LINE_FLAG_INPUT = 1 << 2
+_GPIO_V2_LINE_FLAG_EDGE_RISING = 1 << 4
+_GPIO_V2_LINE_FLAG_BIAS_PULL_DOWN = 1 << 9
+_LINE_REQUEST_SIZE = 592                     # sizeof(struct gpio_v2_line_request)
+_LINE_EVENT_SIZE = 48                        # sizeof(struct gpio_v2_line_event)
+
+
+def _request_edge_lines(chip, gpios, consumer=b"uwb_package irq"):
+    """
+    Request `gpios` of /dev/gpiochip<chip> as inputs with pull-down and
+    rising-edge events. Returns the line request's file descriptor: it
+    becomes readable when an edge was detected; each event read from it is
+    one struct gpio_v2_line_event.
+    """
+    req = bytearray(_LINE_REQUEST_SIZE)
+    struct.pack_into("%dI" % len(gpios), req, 0, *gpios)            # offsets[64]
+    struct.pack_into("31s", req, 256, consumer)                     # consumer[32]
+    struct.pack_into("Q", req, 288, _GPIO_V2_LINE_FLAG_INPUT |      # config.flags
+                     _GPIO_V2_LINE_FLAG_EDGE_RISING | _GPIO_V2_LINE_FLAG_BIAS_PULL_DOWN)
+    struct.pack_into("I", req, 560, len(gpios))                     # num_lines
+    chip_fd = os.open("/dev/gpiochip%d" % chip, os.O_RDWR | os.O_CLOEXEC)
+    try:
+        fcntl.ioctl(chip_fd, _GPIO_V2_GET_LINE_IOCTL, req)
+    finally:
+        os.close(chip_fd)   # the line request stays valid on its own
+    return struct.unpack_from("i", req, 588)[0]                     # fd
 
 
 class Line:
@@ -146,19 +185,25 @@ class Port:
         lgpio.gpio_claim_input(self._h, self.pins["rst"], lgpio.SET_PULL_UP)
         self.rst = Line(self._h, self.pins["rst"])
 
-        # --- IRQ from DW3000 ---
+        # --- IRQ from each DW3000 (index = device, like "cs") ---
         # The DW3000 drives this line push-pull (active high); the pull-down
-        # only stops it floating (and raising phantom interrupts) if the
-        # module is absent.
-        self.irq = None
-        if self.pins["irq"] is not None:
-            lgpio.gpio_claim_input(self._h, self.pins["irq"], lgpio.SET_PULL_DOWN)
-            self.irq = Line(self._h, self.pins["irq"])
+        # only stops it floating (and raising phantom interrupts) if a
+        # module is absent. Requested from the kernel with edge detection,
+        # see _request_edge_lines().
+        self.irq_gpios = list(self.pins["irq"] or [])
+        self._irq_fd = None
+        if self.irq_gpios:
+            try:
+                self._irq_fd = _request_edge_lines(self.pins["gpiochip"], self.irq_gpios)
+            except OSError as e:
+                raise RuntimeError("IRQ GPIOs %s not usable (%s) -- in use by something else?"
+                                   % (self.irq_gpios, e))
 
         # --- interrupt dispatch state (see set_dwic_isr) ---
         self.isr_overruns = 0       # times the line was still high after the pass limit
         self._isr = None
-        self._irq_cb = None
+        self._irq_thread = None
+        self._irq_wake_r, self._irq_wake_w = os.pipe()  # wakes the IRQ thread to stop it
 
         # --- WAKEUP line to DW3000 ---
         self.wakeup = None
@@ -214,52 +259,79 @@ class Port:
     # -----------------------------------------------------------------
     # IRQ handling -- equivalent of port_set_dwic_isr() in upstream port.c
     # -----------------------------------------------------------------
+    @property
+    def irq_count(self):
+        """Number of devices with an IRQ line (PINS["irq"])."""
+        return len(self.irq_gpios)
+
+    def irq_value(self, index):
+        """Current level of device `index`'s IRQ line (1 = event pending)."""
+        values = bytearray(struct.pack("QQ", 0, 1 << index))   # bits, mask
+        fcntl.ioctl(self._irq_fd, _GPIO_V2_LINE_GET_VALUES_IOCTL, values)
+        return struct.unpack_from("Q", values, 0)[0] >> index & 1
+
     def set_dwic_isr(self, handler):
         """
-        Install `handler` (normally decadriver's dwt_isr) to run whenever the
-        DW3000 raises its IRQ line (rising edge, as upstream).
+        Call `handler(index)` whenever device `index` raises its IRQ line
+        (rising edge, as upstream). The handler normally selects that device
+        and runs decadriver's dwt_isr.
 
-        `handler` runs on lgpio's callback thread, under `self.lock`, so it
-        never splits a main-thread SPI transaction. Callbacks it calls (the
-        examples' rx_ok_cb etc.) run on that thread too.
+        `handler` runs on the IRQ thread, under `self.lock`, so it never
+        splits an SPI transaction of another thread. That thread sleeps in
+        the kernel until an edge comes; callbacks the handler calls run on
+        it too.
         """
-        if self.irq is None:
-            raise RuntimeError("IRQ pin not defined (see dw_platform/port.py)")
+        if self._irq_fd is None:
+            raise RuntimeError("IRQ pins not defined (see PINS in dw_platform/port.py)")
         self.clear_dwic_isr()
         self._isr = handler
-        gpio = self.pins["irq"]
-        # Re-claim the line (claimed as plain input in __init__) for edge alerts.
-        lgpio.gpio_free(self._h, gpio)
-        lgpio.gpio_claim_alert(self._h, gpio, lgpio.RISING_EDGE, lgpio.SET_PULL_DOWN)
-        self._irq_cb = lgpio.callback(self._h, gpio, lgpio.RISING_EDGE, self._irq_entry)
-        # An edge that came before the callback was registered is lost; the
-        # line may already be high.
-        if self.irq.value():
-            self.service_irq()
+        self._irq_thread = threading.Thread(target=self._irq_loop, name="dw3000-irq", daemon=True)
+        self._irq_thread.start()
+        # A line that was already high before the thread started has no
+        # fresh edge to report.
+        for index in range(self.irq_count):
+            if self.irq_value(index):
+                self.service_irq(index)
 
     def clear_dwic_isr(self):
         """Stop calling the handler (e.g. on exit)."""
-        if self._irq_cb is not None:
-            self._irq_cb.cancel()
-            self._irq_cb = None
+        thread, self._irq_thread = self._irq_thread, None
+        if thread is not None:
+            os.write(self._irq_wake_w, b"x")
+            if thread is not threading.current_thread():
+                thread.join(timeout=1.0)
+            os.read(self._irq_wake_r, 1)
         self._isr = None
 
-    def _irq_entry(self, chip, gpio, level, timestamp):
-        self.service_irq()
-
-    def service_irq(self):
+    def _irq_loop(self):
         """
-        Run the installed handler. Repeats while the IRQ line is still high:
-        the line is level-like (it stays high while any enabled event is
-        pending), so an event that arrives while the handler is already
-        running produces no fresh edge to trigger on.
+        IRQ thread: sleep until the kernel reports an edge on an IRQ line
+        (or clear_dwic_isr wakes it), then service that device.
+        """
+        index_of = {gpio: i for i, gpio in enumerate(self.irq_gpios)}
+        while True:
+            ready, _, _ = select.select([self._irq_fd, self._irq_wake_r], [], [])
+            if self._irq_wake_r in ready:
+                return
+            data = os.read(self._irq_fd, 16 * _LINE_EVENT_SIZE)
+            for off in range(0, len(data) - _LINE_EVENT_SIZE + 1, _LINE_EVENT_SIZE):
+                gpio = struct.unpack_from("I", data, off + 12)[0]   # gpio_v2_line_event.offset
+                if gpio in index_of:
+                    self.service_irq(index_of[gpio])
+
+    def service_irq(self, index):
+        """
+        Run the installed handler for device `index`. Repeats while its IRQ
+        line is still high: the line is level-like (it stays high while any
+        enabled event is pending), so an event that arrives while the handler
+        is already running produces no fresh edge to trigger on.
         """
         with self.lock:
             if self._isr is None:
                 return
             for _ in range(_ISR_MAX_PASSES):
-                self._isr()
-                if not self.irq.value():
+                self._isr(index)
+                if not self.irq_value(index):
                     return
             self.isr_overruns += 1  # still asserted after the limit
 
@@ -276,6 +348,9 @@ class Port:
         if self._h is None:
             return
         self.clear_dwic_isr()
+        if self._irq_fd is not None:
+            os.close(self._irq_fd)
+            self._irq_fd = None
         self.spi.close()
         lgpio.gpiochip_close(self._h)
         self._h = None

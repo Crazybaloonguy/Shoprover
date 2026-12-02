@@ -1,23 +1,50 @@
 """
-Start-up of the DW3000 devices for the node, and receiving and ranging on
-all of them.
+Start-up of the DW3000 devices for the node, and registering, receiving
+and ranging on all of them -- driven by the DW3000 interrupts.
 
 The driver itself is the subpackage uwb_package.driver. Importing its
 dw_platform opens SPI and the GPIOs, so it is only imported in
 init_dw3000(), once the node is running.
 
-The devices share SPI0 and RSTn and differ only in CSn (PINS in
-driver/dw_platform/port.py); device i is the one on the i-th CS pin.
+The devices share SPI0 and RSTn and differ only in CSn and IRQ (PINS in
+driver/dw_platform/port.py); device i is the one on the i-th CS / IRQ pin.
+
+Interrupts:
+  Each DW3000 raises its IRQ line when one of the enabled events happens
+  (frame sent, frame received, receive timeout, receive error). port.py has
+  a thread that sleeps in the kernel until such an edge comes and then runs
+  _isr() for that device: it selects the device and calls dwt_isr(), which
+  clears the events and calls the device's _Anchor callbacks. The callbacks
+  do the work (re-enable the receiver, answer a POLL, compute the distance)
+  and hand results to the node through a queue. Nothing reads the status
+  register in a loop; the node's thread sleeps in receive_event() /
+  register() until an interrupt has delivered something.
+
+  The callbacks run on the IRQ thread with port.lock held. Every other
+  access to a device (from the node's thread) goes through _device(), which
+  holds the same lock, so the two never mix their SPI transactions or
+  device selection.
 """
 
+import contextlib
 import queue
 import threading
 import time
 
 _dwt = None         # driver.decadriver.deca_device, once init_dw3000() has run
+_R = None           # driver.decadriver.deca_regs
+_cu = None          # driver.commmunication_utils
+_ranging = None     # driver.ranging
 _port = None
 _count = 0
-_listener = None    # _Listener started by receive_event()
+_anchors = []       # _Anchor per initialised device
+_events = queue.Queue()     # results for receive_event(); None = stop waiting
+
+# _Anchor states
+_IDLE = 0           # receiver off, nothing expected
+_REGISTER = 1       # REGISTER sent, waiting for the tag's ACK
+_LISTEN = 2         # registered, receiver on, waiting for a POLL (or other message)
+_FINAL = 3          # response to a POLL scheduled, waiting for the FINAL
 
 
 def select_device(index):
@@ -26,23 +53,35 @@ def select_device(index):
     _dwt.dwt_setlocaldataptr(index)
 
 
+@contextlib.contextmanager
+def _device(index):
+    """Select device `index` and keep the IRQ thread out until the block ends."""
+    with _port.lock:
+        select_device(index)
+        yield
+
+
 def init_dw3000(count):
     """
     Reset all devices, then initialise and configure devices 0 .. count-1,
-    as the driver's examples do for one. The configuration must match the
-    tag.
+    as the driver's examples do for one, and enable their interrupts. The
+    configuration must match the tag.
     """
-    global _dwt, _port, _count
+    global _dwt, _R, _cu, _ranging, _port, _count
     from uwb_package.driver.dw_platform.port import port
     from uwb_package.driver.decadriver import deca_device as dwt
     from uwb_package.driver.decadriver import deca_regs as R
     from uwb_package.driver.decadriver.deca_types import DwtConfig
     from uwb_package.driver.config_options import txconfig_options
+    from uwb_package.driver import commmunication_utils as cu
     from uwb_package.driver import ranging
 
     if count > port.device_count:
         raise RuntimeError('%d anchors, but only %d CS pins in dw_platform/port.py'
                            % (count, port.device_count))
+    if count > port.irq_count:
+        raise RuntimeError('%d anchors, but only %d IRQ pins in dw_platform/port.py'
+                           % (count, port.irq_count))
 
     config = DwtConfig(
         chan=5,
@@ -60,15 +99,24 @@ def init_dw3000(count):
         pdoaMode=R.DWT_PDOA_M0,
     )
 
-    _dwt, _port = dwt, port
+    _dwt, _R, _cu, _ranging, _port = dwt, R, cu, ranging, port
 
     port.spi_set_rate_high()
     port.reset_dwic()       # shared RSTn: resets all devices at once
     time.sleep(0.002)       # INIT_RC -> IDLE_RC
 
+    irq_mask = (R.SYS_ENABLE_LO_TXFRS_ENABLE_BIT_MASK |     # frame sent
+                R.SYS_ENABLE_LO_RXFCG_ENABLE_BIT_MASK |     # good frame received
+                R.SYS_ENABLE_LO_RXFTO_ENABLE_BIT_MASK |     # receive timeouts
+                R.SYS_ENABLE_LO_RXPTO_ENABLE_BIT_MASK |
+                R.SYS_ENABLE_LO_RXPHE_ENABLE_BIT_MASK |     # receive errors
+                R.SYS_ENABLE_LO_RXFCE_ENABLE_BIT_MASK |
+                R.SYS_ENABLE_LO_RXFSL_ENABLE_BIT_MASK |
+                R.SYS_ENABLE_LO_RXSTO_ENABLE_BIT_MASK)
+
     for index in range(count):
         select_device(index)
-        name = 'DW3000 %d (CSn GPIO%d)' % (index, port.cs.gpio)
+        name = 'DW3000 %d (CSn GPIO%d, IRQ GPIO%d)' % (index, port.cs.gpio, port.irq_gpios[index])
 
         t_end = time.monotonic() + 1.0
         while not dwt.dwt_checkidlerc():
@@ -83,64 +131,136 @@ def init_dw3000(count):
         dwt.dwt_configuretxrf(txconfig_options)
         ranging.set_antenna_delays()
         dwt.dwt_setleds(R.DWT_LEDS_ENABLE | R.DWT_LEDS_INIT_BLINK)
+
+        anchor = _Anchor(index)
+        dwt.dwt_setcallbacks(anchor.on_tx_done, anchor.on_rx_ok, anchor.on_rx_fail, anchor.on_rx_fail)
+        dwt.dwt_setinterrupt(irq_mask, 0, R.DWT_ENABLE_INT_ONLY)
+        dwt.dwt_write32bitreg(R.SYS_STATUS_ID, R.SYS_STATUS_ALL_TX | R.SYS_STATUS_ALL_RX_GOOD |
+                              R.SYS_STATUS_ALL_RX_ERR | R.SYS_STATUS_ALL_RX_TO)
+        _anchors.append(anchor)
         _count = index + 1
 
     select_device(0)
+    port.set_dwic_isr(_isr)
 
 
-class _Listener(threading.Thread):
+def _isr(index):
+    """Interrupt of device `index` (IRQ thread, port.lock held)."""
+    select_device(index)
+    _dwt.dwt_isr()
+
+
+class _Anchor:
     """
-    Keeps the receivers of devices 0 .. len(addresses)-1 on and queues what
-    each of them gets for its anchor address (see receive_event()). A POLL
-    is answered right here (ranging.respond), since the response has to go
-    out at a fixed time after it; the resulting distance is queued.
+    What one DW3000 is doing, and its interrupt callbacks. The callbacks
+    run on the IRQ thread, with this device selected and port.lock held
+    (dwt_isr has already cleared the event).
 
     A DW3000's receiver is off after every frame, also after one for another
     anchor, so every device hears a frame but must listen again right after
-    it. This thread does nothing else: if the caller handled a message here
-    (e.g. logged it), a frame arriving meanwhile, like the next anchor's
-    poll, would find all receivers off and be lost.
-
-    While one device answers a poll (one DS-TWR exchange, ~35 ms), the
-    others are not looked after; the tag ranges one anchor at a time.
+    it -- done here in the callback, so no frame (e.g. the next anchor's
+    POLL) finds the receivers off. A POLL is answered right here too, since
+    the response has to go out at a fixed time after it.
     """
 
-    def __init__(self, addresses):
-        super().__init__(daemon=True)
-        self.addresses = list(addresses)
-        self.messages = queue.Queue()
-        self.stop = threading.Event()
-        self.error = None
+    def __init__(self, index):
+        self.index = index
+        self.addr = None
+        self.state = _IDLE
+        self.tag_addr = None            # tag that acknowledged the REGISTER
+        self.registered = threading.Event()
+        self._range_tag = None          # tag of the exchange in _FINAL
+        self._poll_rx_ts = None
 
-    def run(self):
-        from uwb_package.driver import commmunication_utils as cu
-        from uwb_package.driver import ranging
-        try:
-            for index in range(len(self.addresses)):
-                select_device(index)
-                cu.rx_start()
-            while not self.stop.is_set():
-                for index, addr in enumerate(self.addresses):
-                    select_device(index)
-                    data = cu.rx_poll()
-                    if data is None:
-                        continue            # still listening
-                    msg = cu.parse_msg(data, addr)
-                    if msg is not None and msg[0] == cu.MSG_POLL and msg[2] == addr:
-                        distance = ranging.respond(addr, msg[1])
-                        self.messages.put(('range', index, msg[1], distance))
-                    elif msg is not None:
-                        self.messages.put(('msg', index, msg))
-                    cu.rx_start()           # listen again
-        except Exception as e:
-            self.error = e
+    def on_tx_done(self, cb):
+        # Nothing to do: after REGISTER and the response the DW3000 turns its
+        # receiver on by itself (DWT_RESPONSE_EXPECTED).
+        pass
+
+    def on_rx_ok(self, cb):
+        length = cb.datalength - _R.FCS_LEN
+        data = _dwt.dwt_readrxdata(length, 0) if length > 0 else b''
+        msg = _cu.parse_msg(data, self.addr)
+
+        if self.state == _FINAL:
+            self._finish_range(msg)
+            return
+
+        if self.state == _REGISTER:
+            if msg is not None and msg[0] == _cu.MSG_ACK and msg[2] == self.addr:
+                self.tag_addr = msg[1]
+                self.state = _LISTEN
+                self.registered.set()
+        elif self.state == _LISTEN and msg is not None:
+            code, src, dest, _ = msg
+            if code == _cu.MSG_POLL and dest == self.addr:
+                self._poll_rx_ts = _ranging.respond_start(self.addr, src)
+                if self._poll_rx_ts is not None:
+                    self._range_tag = src
+                    self.state = _FINAL     # next interrupt: FINAL, timeout or error
+                    return
+                _events.put(('range', self.index, src, None))
+            else:
+                _events.put(('msg', self.index, msg))
+        self._listen()
+
+    def on_rx_fail(self, cb):
+        """Receive timeout or error."""
+        if self.state == _FINAL:
+            self._finish_range(None)
+        else:
+            self._listen()
+
+    def _finish_range(self, msg):
+        distance = _ranging.respond_finish(msg, self._range_tag, self._poll_rx_ts)
+        _events.put(('range', self.index, self._range_tag, distance))
+        self.state = _LISTEN
+        self._listen()
+
+    def _listen(self):
+        """Turn the receiver on again, if this anchor is waiting for something."""
+        if self.state in (_REGISTER, _LISTEN):
+            _cu.rx_start()
 
 
-def receive_event(addresses, stop):
+def register(index, addr, stop, ack_timeout=0.2, retry=0.5):
     """
-    Listen on devices 0 .. len(addresses)-1 at once until one of them gets
-    something for its anchor address addresses[i]. Every device hears every
-    frame, but only the addressed one takes it. Returns one of
+    Register device `index` as anchor `addr` at the tag: send REGISTER (to
+    BROADCAST) until the tag answers with ACK, as handshake.register_with_tag
+    does, but the ACK is received by the interrupt callbacks while this
+    thread sleeps on an Event.
+
+    Returns the tag's address, or None once the threading.Event `stop` is set.
+    Afterwards the device keeps listening for POLLs (see receive_event()).
+    """
+    anchor = _anchors[index]
+    anchor.registered.clear()
+    while not stop.is_set():
+        with _device(index):
+            anchor.addr = addr
+            anchor.state = _REGISTER
+            frame = _cu.build_msg(_cu.MSG_REGISTER, _cu.BROADCAST, addr)
+            _dwt.dwt_setrxaftertxdelay(0)
+            _dwt.dwt_writetxdata(len(frame), bytes(frame), 0)
+            _dwt.dwt_writetxfctrl(len(frame) + _R.FCS_LEN, 0, 0)
+            _dwt.dwt_starttx(_R.DWT_START_TX_IMMEDIATE | _R.DWT_RESPONSE_EXPECTED)
+
+        if anchor.registered.wait(ack_timeout):
+            return anchor.tag_addr
+        with _device(index):
+            if anchor.registered.is_set():      # ACK came just now
+                return anchor.tag_addr
+            anchor.state = _IDLE
+            _dwt.dwt_forcetrxoff()
+        stop.wait(retry)
+    return None
+
+
+def receive_event():
+    """
+    Wait until one of the registered anchors got something for its address.
+    Every device hears every frame, but only the addressed one takes it.
+    Returns one of
 
         ('range', device, tag_addr, distance)   the tag ranged this anchor;
                                                 distance in m, None if the
@@ -148,37 +268,24 @@ def receive_event(addresses, stop):
         ('msg', device, (code, src, dest, payload))   any other message for
                                                 this anchor (or BROADCAST)
 
-    or None once the threading.Event `stop` is set. The devices keep
-    listening between calls (in a background thread, see _Listener), so
-    nothing is missed while the caller handles one; shutdown() stops that.
+    or None after cancel_receive(). The thread sleeps until an interrupt
+    delivers something; the devices keep listening between calls, so
+    nothing is missed while the caller handles an event.
     """
-    global _listener
-    if _listener is None or _listener.addresses != list(addresses):
-        _stop_listener()
-        _listener = _Listener(addresses)
-        _listener.start()
-
-    while not stop.is_set():
-        if _listener.error is not None:
-            raise RuntimeError('receiving failed: %s' % _listener.error)
-        try:
-            return _listener.messages.get(timeout=0.1)
-        except queue.Empty:
-            pass
-    return None
+    return _events.get()
 
 
-def _stop_listener():
-    global _listener
-    if _listener is not None:
-        _listener.stop.set()
-        _listener.join(timeout=1.0)
-        _listener = None
+def cancel_receive():
+    """Make a waiting (or the next) receive_event() return None."""
+    _events.put(None)
 
 
 def shutdown():
-    """Stop receiving and turn the transceivers off (of the devices initialised so far)."""
-    _stop_listener()
+    """Stop the interrupts and turn the transceivers off (of the devices initialised so far)."""
+    if _port is None:
+        return
+    _port.clear_dwic_isr()
     for index in range(_count):
-        select_device(index)
-        _dwt.dwt_forcetrxoff()
+        with _device(index):
+            _anchors[index].state = _IDLE
+            _dwt.dwt_forcetrxoff()

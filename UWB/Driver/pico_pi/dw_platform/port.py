@@ -32,7 +32,7 @@ import utime as time
 BOARD = "ardupico"          # "ardupico" or "flexypin"
 
 _RST_GPIO_BY_BOARD = {
-    "ardupico": 9,
+    "ardupico": 7,
     "flexypin": 9,
 }
 
@@ -64,8 +64,8 @@ PINS = {
 # SPI clock speeds. The DW3000 requires a slow SPI clock (<3 MHz) until
 # dwt_initialise() has completed (it reads OTP/tuning values at low speed),
 # then can be run fast (~20-38 MHz depending on IC state) afterward.
-SPI_SLOW_HZ = 2_000_000
-SPI_FAST_HZ = 16_000_000
+SPI_SLOW_HZ = 1_000_000
+SPI_FAST_HZ = 1_000_000
 
 # Safety valve for the interrupt servicing loop (see Port.service_irq).
 _ISR_MAX_PASSES = 16

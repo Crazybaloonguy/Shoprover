@@ -13,7 +13,8 @@ configuration as the other side.
     T5  FINAL (T1, T4, T5) ------------->   T6   -> anchor computes the distance
 
 The tag only drives the exchange (range_anchor); the anchor gets the
-distance (respond).
+distance (respond_start when the POLL came in, respond_finish when the
+FINAL came in -- both called from the interrupt handler, see uwb_driver.py).
 """
 
 from .decadriver import deca_device as dwt
@@ -153,12 +154,17 @@ def range_anchor(my_addr: int, anchor_addr: int) -> bool:
         dwt.dwt_setrxtimeout(0)
 
 
-def respond(my_addr: int, tag_addr: int):
+def respond_start(my_addr: int, tag_addr: int):
     """
-    Anchor side: call right after a POLL from `tag_addr` to `my_addr` has
-    been received (its RX timestamp is still in the DW3000). Sends the
-    response, receives the final and computes the distance.
-    Returns the distance in metres, or None if the exchange failed.
+    Anchor side, first half: call right after a POLL from `tag_addr` to
+    `my_addr` has been received (its RX timestamp is still in the DW3000).
+    Schedules the response; the DW3000 turns its receiver on by itself
+    afterwards (DWT_RESPONSE_EXPECTED) and raises an interrupt when the
+    final arrives or the receive window times out -- then call
+    respond_finish().
+
+    Returns the POLL's RX timestamp (needed by respond_finish), or None if
+    the response could not be sent (its send time had already passed).
     """
     poll_rx_ts = get_rx_timestamp_u64()
 
@@ -167,34 +173,42 @@ def respond(my_addr: int, tag_addr: int):
     dwt.dwt_setdelayedtrxtime(resp_tx_time)
     dwt.dwt_setrxaftertxdelay(RESP_TX_TO_FINAL_RX_DLY_UUS)
     dwt.dwt_setrxtimeout(FINAL_RX_TIMEOUT_UUS)
-    try:
-        resp = cu.build_msg(cu.MSG_RESP, tag_addr, my_addr)
-        _note_slack(resp_tx_time)
-        if not _send(resp, R.DWT_START_TX_DELAYED | R.DWT_RESPONSE_EXPECTED):
-            _note_late()
-            return None     # delayed TX time already passed
 
-        msg = cu.parse_msg(_wait_frame(), my_addr)
-        if (msg is None or msg[0] != cu.MSG_FINAL or msg[1] != tag_addr
-                or len(msg[3]) < FINAL_PAYLOAD_LEN):
-            return None
-
-        resp_tx_ts = get_tx_timestamp_u64()
-        final_rx_ts = get_rx_timestamp_u64()
-        payload = msg[3]
-        poll_tx_ts = final_msg_get_ts(payload, FINAL_POLL_TX_TS_IDX)
-        resp_rx_ts = final_msg_get_ts(payload, FINAL_RESP_RX_TS_IDX)
-        final_tx_ts = final_msg_get_ts(payload, FINAL_FINAL_TX_TS_IDX)
-
-        # Time of flight. The 32-bit counters wrap, so all differences are
-        # taken modulo 2^32 (they are positive and below 2^32 ticks, ~67 ms).
-        Ra = (resp_rx_ts - poll_tx_ts) & 0xFFFFFFFF
-        Rb = (final_rx_ts - resp_tx_ts) & 0xFFFFFFFF
-        Da = (final_tx_ts - resp_rx_ts) & 0xFFFFFFFF
-        Db = (resp_tx_ts - poll_rx_ts) & 0xFFFFFFFF
-        # tof = (Ra*Rb - Da*Db) / (Ra + Rb + Da + Db), exact integer
-        # numerator/denominator, truncated to whole device ticks as upstream.
-        tof_dtu = int((Ra * Rb - Da * Db) / (Ra + Rb + Da + Db))
-        return tof_dtu * R.DWT_TIME_UNITS * SPEED_OF_LIGHT
-    finally:
+    resp = cu.build_msg(cu.MSG_RESP, tag_addr, my_addr)
+    _note_slack(resp_tx_time)
+    if not _send(resp, R.DWT_START_TX_DELAYED | R.DWT_RESPONSE_EXPECTED):
+        _note_late()
         dwt.dwt_setrxtimeout(0)
+        return None     # delayed TX time already passed
+    return poll_rx_ts
+
+
+def respond_finish(msg, tag_addr: int, poll_rx_ts: int):
+    """
+    Anchor side, second half: `msg` is what arrived after the response
+    (parsed with cu.parse_msg), or None if nothing valid arrived in the
+    window (RX timeout / error). Turns the receive timeout off again.
+    Returns the distance in metres, or None if the exchange failed.
+    """
+    dwt.dwt_setrxtimeout(0)
+    if (msg is None or msg[0] != cu.MSG_FINAL or msg[1] != tag_addr
+            or len(msg[3]) < FINAL_PAYLOAD_LEN):
+        return None
+
+    resp_tx_ts = get_tx_timestamp_u64()
+    final_rx_ts = get_rx_timestamp_u64()
+    payload = msg[3]
+    poll_tx_ts = final_msg_get_ts(payload, FINAL_POLL_TX_TS_IDX)
+    resp_rx_ts = final_msg_get_ts(payload, FINAL_RESP_RX_TS_IDX)
+    final_tx_ts = final_msg_get_ts(payload, FINAL_FINAL_TX_TS_IDX)
+
+    # Time of flight. The 32-bit counters wrap, so all differences are
+    # taken modulo 2^32 (they are positive and below 2^32 ticks, ~67 ms).
+    Ra = (resp_rx_ts - poll_tx_ts) & 0xFFFFFFFF
+    Rb = (final_rx_ts - resp_tx_ts) & 0xFFFFFFFF
+    Da = (final_tx_ts - resp_rx_ts) & 0xFFFFFFFF
+    Db = (resp_tx_ts - poll_rx_ts) & 0xFFFFFFFF
+    # tof = (Ra*Rb - Da*Db) / (Ra + Rb + Da + Db), exact integer
+    # numerator/denominator, truncated to whole device ticks as upstream.
+    tof_dtu = int((Ra * Rb - Da * Db) / (Ra + Rb + Da + Db))
+    return tof_dtu * R.DWT_TIME_UNITS * SPEED_OF_LIGHT

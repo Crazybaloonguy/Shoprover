@@ -13,8 +13,9 @@ is estimated on the way, see get_coordinates) and transformed into the
 fixed frame goal_frame with the current pose of the vehicle (TF). There it
 goes through a Kalman filter after every round; every publish_period the
 filtered position is published on goal_update (goal for Nav2), so it is
-based on all rounds since (~10 at 20 rounds/s). The DW3000 work runs in a worker
-thread, so the node keeps spinning while it waits for the tag. Progress
+based on all rounds since (~10 at 20 rounds/s). The DW3000s are driven by
+their interrupts (see uwb_driver.py); a worker thread sleeps until they
+deliver a result, so the node keeps spinning while it waits for the tag. Progress
 and results go out through UwbPublisher.
 
 Parameters:
@@ -86,17 +87,13 @@ class UwbNode(Node):
             self.get_logger().info('initialising %d anchors at addresses %s' % (
                 len(anchors), ', '.join('0x%04X' % a for a in anchors)))
             uwb_driver.init_dw3000(len(anchors))
-            from uwb_package.driver.handshake import register_with_tag
 
             registered = [] # make sure the tag is running first, otherwise the anchors will never register
             for device, addr in enumerate(anchors):
-                uwb_driver.select_device(device)
                 self.get_logger().info('anchor 0x%04X: registering at the tag' % addr)
-                tag_addr = None
-                while tag_addr is None:
-                    if self._stop.is_set():
-                        return
-                    tag_addr = register_with_tag(addr, max_tries=1)
+                tag_addr = uwb_driver.register(device, addr, self._stop)
+                if tag_addr is None:
+                    return                                  # node is shutting down
                 registered.append(addr)
                 self.uwb_publisher.publish_anchors(registered)
                 self.get_logger().info('anchor 0x%04X: registered at tag 0x%04X' % (addr, tag_addr))
@@ -123,7 +120,7 @@ class UwbNode(Node):
         t_publish = t_stats = time.monotonic()
         rounds = 0                                       # complete rounds since the last stats line
         while True:
-            event = uwb_driver.receive_event(anchors, self._stop)
+            event = uwb_driver.receive_event()   # sleeps until an interrupt delivered something
             if event is None:
                 return
             now = time.monotonic()
@@ -166,6 +163,7 @@ class UwbNode(Node):
 
     def destroy_node(self):
         self._stop.set()
+        uwb_driver.cancel_receive()     # wake the worker if it waits in receive_event()
         self._worker.join(timeout=2.0)
         uwb_driver.shutdown()
         super().destroy_node()

@@ -72,11 +72,15 @@ Note: Nachrichtenformat (`commmunication_utils.py`), Handshake (`handshake.py`) 
    | 3V3 | 3V3 (Pin 1 oder 17), alle Module |
    | GND | GND (z. B. Pin 6), alle Module |
    | RSTn | GPIO25 (Pin 22), alle Module |
-   | IRQ, WAKEUP | nicht anschließen (werden nicht gebraucht) |
+   | IRQ | Modul 0: GPIO5 (Pin 29), Modul 1: GPIO6 (Pin 31), Modul 2: GPIO13 (Pin 33) |
+   | WAKEUP | nicht anschließen (wird nicht gebraucht) |
 
    **Jumper J1 auf jedem EVB auf „Up“** stellen, damit die Module die 3,3 V vom Pi bekommen.
 
-   Note: Der Treiber fragt das Statusregister ab, statt auf IRQ zu warten. Deshalb wird die IRQ-Leitung nicht gebraucht.
+   Note: Der Node arbeitet mit Interrupts: Jedes Modul meldet über seine IRQ-Leitung, wenn ein Frame
+   angekommen oder gesendet ist oder ein Empfang abgelaufen ist. Ein Thread schläft im Kernel, bis eine
+   steigende Flanke kommt, und arbeitet erst dann das Ereignis ab. Ohne angeschlossene IRQ-Leitungen
+   empfängt der Node nichts.
 
    Note: GPIO-Nummer und Pin-Nummer nicht verwechseln: GPIO25 ist Pin 22, Pin 25 ist GND.
 
