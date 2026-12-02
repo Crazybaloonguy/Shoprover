@@ -101,7 +101,7 @@ def init_dw3000(count):
 
     _dwt, _R, _cu, _ranging, _port = dwt, R, cu, ranging, port
 
-    port.spi_set_rate_high()
+    port.spi_set_rate_low() # DW3000 needs < 3 MHz until dwt_initialise() is done
     port.reset_dwic()       # shared RSTn: resets all devices at once
     time.sleep(0.002)       # INIT_RC -> IDLE_RC
 
@@ -124,7 +124,9 @@ def init_dw3000(count):
                 raise RuntimeError('%s does not reach IDLE_RC (check wiring, RSTn, SPI)' % name)
 
         if dwt.dwt_initialise(R.DWT_DW_INIT) == R.DWT_ERROR:
-            raise RuntimeError('%s: dwt_initialise failed' % name)
+            raise RuntimeError('%s: dwt_initialise failed, DEV_ID read 0x%08X instead of 0x%08X '
+                               '(0x00000000 / 0xFFFFFFFF: no answer -- check power/J1, MISO, CSn)'
+                               % (name, dwt.dwt_readdevid(), R.DWT_C0_DEV_ID))
         if dwt.dwt_configure(config):
             raise RuntimeError('%s: dwt_configure failed' % name)
 
@@ -140,6 +142,7 @@ def init_dw3000(count):
         _anchors.append(anchor)
         _count = index + 1
 
+    port.spi_set_rate_high()    # all devices initialised: fast from now on
     select_device(0)
     port.set_dwic_isr(_isr)
 

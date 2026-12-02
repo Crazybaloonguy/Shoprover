@@ -88,8 +88,8 @@ PINS = {
 # dwt_initialise() has completed (it reads OTP/tuning values at low speed),
 # then can be run fast (~20-38 MHz depending on IC state) afterward. The Pi 4
 # rounds these down to core_clk / (even divider).
-SPI_SLOW_HZ = 2_000_000
-SPI_FAST_HZ = 16_000_000
+SPI_SLOW_HZ = 1_000_000
+SPI_FAST_HZ = 1_000_000     # kept slow, same as the Pico: 16 MHz was unreliable over the jumper wires
 
 # Safety valve for the interrupt servicing loop (see Port.service_irq).
 _ISR_MAX_PASSES = 16
