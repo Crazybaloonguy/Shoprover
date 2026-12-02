@@ -42,6 +42,6 @@ sleep 5
 
 ros2 launch nav2_bringup bringup_launch.py use_sim_time:=false slam:=False \
   params_file:="$CONFIG/nav2_a.yaml" \
-  map:=/home/shoprover/Desktop/map2/shoprover.yaml &
+  map:=$REPO_DIR/map/shoprover.yaml &
 
 wait
