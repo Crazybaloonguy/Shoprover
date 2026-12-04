@@ -2,16 +2,16 @@
   Follow the UWB tag (person) with Nav2. Based on Nav2's follow_point.xml,
   changed for the Shoprover (footprint 1.70 m x 0.70 m, base_link in the middle):
 
-  - Once per second: take the newest goal from goal_update (GoalUpdater),
-    plan a path to it and cut off the last TRUNCATE m (TruncatePath).
-    1.6 m = 0.85 m half the rover length + ~0.45 m inflation + reserve:
-    the front of the rover stops about 0.75 m before the person. Change
-    distance below to stop nearer / further away.
-  - Planning fails (e.g. the goal lies in the person, seen by the lidar):
-    ForceSuccess, the rover keeps driving the last path. Nav2's follow_point
-    would abort the whole navigation here.
-  - FollowPath fails (e.g. the controller sees a collision ahead): wait 1 s
-    and drive on (RecoveryNode + Wait) instead of aborting.
+  - Once per second: take the newest goal (GoalUpdater: from goal_update,
+    or the goal of the NavigateToPose action, whichever is newer; uwb_node
+    sends every new goal both ways), plan a path to it and cut off the last
+    1.6 m (TruncatePath). 1.6 m = 0.85 m half the rover length + ~0.45 m
+    inflation + reserve: the front of the rover stops about 0.75 m before
+    the person. Change distance below to stop nearer / further away.
+  - Planning or FollowPath fails (goal unreachable, collision ahead, ...):
+    the rover stops, both costmaps are cleared, 1 s wait, then it plans
+    again to the NEWEST goal. It never keeps driving an old path to a point
+    the tag has left. Nav2's follow_point would abort the whole navigation.
   - End of the path reached (rover is close enough to the tag): wait 1 s,
     then FollowPath again with the newest path. Nav2's follow_point restarts
     FollowPath at once, in a loop ("Reached the goal!" many times per second).
@@ -21,9 +21,9 @@
 -->
 <root BTCPP_format="4" main_tree_to_execute="FollowTag">
   <BehaviorTree ID="FollowTag">
-    <PipelineSequence name="FollowWithReplanning">
-      <RateController hz="1.0">
-        <ForceSuccess>
+    <RecoveryNode number_of_retries="100000" name="FollowTagRecovery">
+      <PipelineSequence name="FollowWithReplanning">
+        <RateController hz="1.0">
           <Sequence name="PlanToTag">
             <GoalUpdater input_goal="{goal}" output_goal="{updated_goal}">
               <ComputePathToPose goal="{updated_goal}" path="{path}" planner_id="GridBased"
@@ -31,9 +31,7 @@
             </GoalUpdater>
             <TruncatePath distance="1.6" input_path="{path}" output_path="{truncated_path}"/>
           </Sequence>
-        </ForceSuccess>
-      </RateController>
-      <RecoveryNode number_of_retries="100000" name="FollowRecovery">
+        </RateController>
         <KeepRunningUntilFailure>
           <Sequence name="FollowThenPause">
             <FollowPath path="{truncated_path}" controller_id="FollowPath"
@@ -44,8 +42,16 @@
             <Wait wait_duration="1.0"/>
           </Sequence>
         </KeepRunningUntilFailure>
+      </PipelineSequence>
+      <!-- something failed: rover has stopped; clear stale obstacles
+           (e.g. where the person stood), wait, then plan anew -->
+      <Sequence name="Recover">
+        <ClearEntireCostmap name="ClearGlobalCostmap"
+                            service_name="global_costmap/clear_entirely_global_costmap"/>
+        <ClearEntireCostmap name="ClearLocalCostmap"
+                            service_name="local_costmap/clear_entirely_local_costmap"/>
         <Wait wait_duration="1.0"/>
-      </RecoveryNode>
-    </PipelineSequence>
+      </Sequence>
+    </RecoveryNode>
   </BehaviorTree>
 </root>

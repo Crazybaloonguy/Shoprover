@@ -156,6 +156,7 @@ Abstände haben deshalb einen konstanten Fehler.
 | `goal_topic` | `goal_update` | Topic des Ziels für Nav2 |
 | `publish_period` | `1.0` | mindestens so viele Sekunden zwischen zwei Zielen auf `goal_topic` (Nav2 plant ohnehin 1×/s neu); der Filter läuft dazwischen bei jeder Runde mit |
 | `goal_min_move` | `0.3` | neues Ziel nur, wenn sich der Tag seit dem letzten Ziel mindestens so weit (m) bewegt hat |
+| `goal_stop_distance` | `1.85` | Abstand Tag – Mitte des Rovers (m), unter dem keine neuen Ziele gesendet werden, bis der Tag wieder weiter weg ist; Front liegt 0,85 m vor der Mitte, 1,85 = Person ca. 1 m vor der Front |
 | `anchor_positions` | siehe Launch-File | Position jedes Anchors in m relativ zum Fahrzeug als flache Liste `[x0, y0, x1, y1, …]`, gleiche Reihenfolge wie `anchor_addresses`; alle Werte als Float (`0.0`, nicht `0`) |
 
 Note: Die Anchors müssen alle auf gleicher Höhe sitzen. Die Höhe des Tags über den Anchors (Tag an einer Person, Rover
@@ -196,15 +197,17 @@ durch den neuesten Punkt, ohne die Navigation neu zu starten.
 |---|---|---|
 | Neu planen | 1×/s | 1×/s |
 | Abstand Mitte Rover – Tag (`TruncatePath distance`) | 1,0 m (Front 0,15 m vor der Person) | 1,6 m (Front ca. 0,75 m vor der Person, Rover 1,70 m lang) |
-| Planung schlägt fehl (z. B. Ziel liegt in der Person, die der Lidar sieht) | Navigation bricht ab | letzter Pfad wird weiter gefahren (`ForceSuccess`) |
-| Controller schlägt fehl (z. B. Kollision voraus) | Navigation bricht ab | 1 s warten, dann weiter (`RecoveryNode` + `Wait`) |
+| Planung oder Controller schlägt fehl (Ziel unerreichbar, Kollision voraus, …) | Navigation bricht ab | Rover hält an, beide Costmaps werden geleert, 1 s warten, dann neu planen zum **neuesten** Ziel (`RecoveryNode`); nie den alten Pfad zu einem verlassenen Punkt weiterfahren |
 | Ende des Pfads erreicht (Rover nah genug am Tag) | `FollowPath` startet sofort neu, Schleife (`Reached the goal!` viele Male pro Sekunde) | 1 s warten, dann mit dem neuesten Pfad weiter (`Wait`) |
 
 Abstand ändern: `distance` bei `TruncatePath` in `follow_tag.xml`, danach `colcon build`.
 
-Das Ziel der Navigation (`NavigateToPose`) bekommt einen Zeitstempel 1 ms vor dem ersten `goal_update`. Der
-`GoalUpdater` übernimmt nur Ziele, die neuer sind als das Ziel der Navigation; bei gleichem Zeitstempel
-würde er bei jedem Durchlauf `The timestamp of the received goal ... is older than the current goal` melden.
+Jedes neue Ziel geht auf zwei Wegen an Nav2: auf `goal_update` (für den `GoalUpdater`) und als neues
+`NavigateToPose`-Goal, das `bt_navigator` in die laufende Navigation übernimmt (Preemption, das alte Goal endet
+dabei als `aborted`). Funktioniert einer der Wege nicht, greift der andere. Das Goal bekommt einen Zeitstempel
+1 ms vor dem `goal_update`: Der `GoalUpdater` nimmt nur Ziele, die neuer sind als das Goal, sonst meldet er
+bei jedem Durchlauf `The timestamp of the received goal ... is older than the current goal`.
+Im Log: `new goal for the navigation: tag at (…)`.
 
 Bricht Nav2 die Navigation ab oder lehnt sie ab, startet der Node sie mit dem nächsten Ziel neu (frühestens
 nach 2 s). Beim Beenden des Nodes (`Strg+C`) bricht er die Navigation ab, der Rover bleibt stehen.

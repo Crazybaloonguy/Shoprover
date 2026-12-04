@@ -36,6 +36,10 @@ def generate_launch_description():
                 # New goal only if the tag moved at least this far (m) since
                 # the last one; a person standing still sends nothing.
                 'goal_min_move': 0.5,
+                # Tag nearer than this (m) to the middle of the rover: no new
+                # goals until it is further away. Front is 0.85 m ahead of the
+                # middle, so 1.85 = person ~1 m before the front.
+                'goal_stop_distance': 1.85,
             }],
         ),
     ])

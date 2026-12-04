@@ -31,6 +31,9 @@ Parameters:
                     replans once per second anyway)
   goal_min_move     m the tag must have moved since the last goal for a new
                     one (default 0.3)
+  goal_stop_distance  m from the middle of the vehicle (base_link): tag nearer
+                    -> no new goals until it is further away again (default
+                    1.85 = ~1 m before the front, which is 0.85 m ahead)
   start_navigation  start NavigateToPose with the first goal (default true)
   navigation_bt     behavior tree for NavigateToPose (default empty =
                     behavior_trees/follow_tag.xml of this package)
@@ -72,6 +75,7 @@ class UwbNode(Node):
         self.declare_parameter('goal_topic', 'goal_update')
         self.declare_parameter('publish_period', 3.0)
         self.declare_parameter('goal_min_move', 0.3)
+        self.declare_parameter('goal_stop_distance', 1.85)
         self.declare_parameter('start_navigation', True)
         self.declare_parameter('navigation_bt', '')
         self._publish_period = float(self.get_parameter('publish_period').value)
@@ -81,7 +85,8 @@ class UwbNode(Node):
                                           goal_topic=self.get_parameter('goal_topic').value,
                                           start_navigation=self.get_parameter('start_navigation').value,
                                           navigation_bt=self.get_parameter('navigation_bt').value,
-                                          goal_min_move=float(self.get_parameter('goal_min_move').value))
+                                          goal_min_move=float(self.get_parameter('goal_min_move').value),
+                                          goal_stop_distance=float(self.get_parameter('goal_stop_distance').value))
         self._h2 = 0.0              # estimated (height of the tag above the anchors)^2, m^2
         self._height_rounds = 0
         self._kf_pos = None         # Kalman filter: estimated (x, y) in goal_frame, None = no point yet

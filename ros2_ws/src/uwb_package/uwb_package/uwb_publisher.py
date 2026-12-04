@@ -53,10 +53,11 @@ class UwbPublisher:
                4: 'succeeded', 5: 'canceled', 6: 'aborted'}
 
     def __init__(self, node, goal_frame='map', goal_topic='goal_update',
-                 start_navigation=True, navigation_bt='', goal_min_move=0.3):
+                 start_navigation=True, navigation_bt='', goal_min_move=0.3, goal_stop_distance=1.85):
         self._node = node
         self._goal_frame = goal_frame
         self._goal_min_move = goal_min_move     # m, publish only if the tag moved this far
+        self._goal_stop_distance = goal_stop_distance   # m from base_link: tag nearer -> no goals
         self._goal_last = None                  # (x, y) of the last goal published on goal_topic
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self._anchors_pub = node.create_publisher(UInt16MultiArray, 'uwb/anchors', latched)
@@ -127,8 +128,15 @@ class UwbPublisher:
         tag, vehicle: (x, y) in goal_frame; orientation points from the vehicle to the tag.
         Published only if the tag moved >= goal_min_move since the last published
         goal: a person standing still gives no new goals (no replanning, no jitter).
+        Nothing at all (no goal, no navigation start) while the tag is nearer
+        than goal_stop_distance to the vehicle (base_link): the rover is close
+        enough, it waits until the person walks away again.
         Returns True if published.
         """
+        if math.hypot(tag[0] - vehicle[0], tag[1] - vehicle[1]) < self._goal_stop_distance:
+            self._node.get_logger().debug('tag within %.2f m of the vehicle, no new goal'
+                                          % self._goal_stop_distance)
+            return False
         moved = (self._goal_last is None or
                  math.hypot(tag[0] - self._goal_last[0], tag[1] - self._goal_last[1]) >= self._goal_min_move)
         msg = PoseStamped()
@@ -138,48 +146,72 @@ class UwbPublisher:
         yaw = math.atan2(tag[1] - vehicle[1], tag[0] - vehicle[0])
         msg.pose.orientation.z = math.sin(yaw / 2.0)
         msg.pose.orientation.w = math.cos(yaw / 2.0)
-        if moved:
+        action = self._claim_navigation(moved)
+        if moved or action:
             self._goal_pub.publish(msg)
             self._goal_last = (tag[0], tag[1])
-        self._ensure_navigation(msg)    # also when not moved: restarts an ended navigation
+        if action:
+            self._send_navigation_goal(msg, preempt=(action == 'preempt'))
         return moved
 
     # --- navigation -------------------------------------------------------
 
-    def _ensure_navigation(self, pose):
+    def _claim_navigation(self, moved):
         """
-        No navigation running: start NavigateToPose (follow_tag.xml) with pose,
-        at most every NAV_RETRY s. A running navigation gets its new goals only
-        from goal_update (GoalUpdater), no new action goals.
-
-        The action goal gets a stamp 1 ms before pose's: the GoalUpdater only
-        takes a goal from goal_update that is NEWER than the action goal. With
-        the same stamp (same message on both ways) it would warn "timestamp of
-        the received goal is older than the current goal" on every tick until
-        the next goal_update.
+        Decide if this goal also goes to Nav2 as NavigateToPose goal:
+        'start'   no navigation running (at most every NAV_RETRY s, also if
+                  the tag did not move)
+        'preempt' navigation running and the tag moved: bt_navigator puts the
+                  new goal into the running navigation (same behavior tree),
+                  the old action goal ends as aborted
+        None      nothing to send
+        Every new goal thus reaches Nav2 both ways (goal_update for the
+        GoalUpdater and the action goal); if one of them does not work, the
+        other one still does.
         """
         if self._nav_client is None:
-            return
-        x, y = pose.pose.position.x, pose.pose.position.y
+            return None
         with self._nav_lock:
-            if (self._nav_closed or self._nav_pending or self._nav_goal is not None
-                    or time.monotonic() - self._nav_ended < self.NAV_RETRY):
-                return
+            if self._nav_closed or self._nav_pending:
+                return None
+            if self._nav_goal is not None:
+                action = 'preempt' if moved else None
+            elif time.monotonic() - self._nav_ended >= self.NAV_RETRY:
+                action = 'start'
+            else:
+                action = None
+            if action is None:
+                return None
             if not self._nav_client.server_is_ready():
                 self._node.get_logger().warning('navigate_to_pose not available (is Nav2 running?), '
                                                 'navigation not started', throttle_duration_sec=5.0)
-                return
-            goal = self._NavigateToPose.Goal()
-            goal.pose = copy.deepcopy(pose)
-            stamp = goal.pose.header.stamp
-            ns = stamp.sec * 1_000_000_000 + stamp.nanosec - 1_000_000
-            stamp.sec, stamp.nanosec = divmod(ns, 1_000_000_000)
-            goal.behavior_tree = self._nav_bt
+                return None
             self._nav_pending = True
-        self._node.get_logger().info('starting navigation to the tag (%.2f, %.2f) in %s'
-                                     % (x, y, self._goal_frame))
+            return action
+
+    def _send_navigation_goal(self, pose, preempt):
+        """
+        The action goal gets a stamp 1 ms before pose's (= the goal_update
+        message): the GoalUpdater only takes a goal from goal_update that is
+        NEWER than the action goal. With the same stamp it would warn
+        "timestamp of the received goal is older than the current goal" on
+        every tick until the next goal_update.
+        """
+        goal = self._NavigateToPose.Goal()
+        goal.pose = copy.deepcopy(pose)
+        stamp = goal.pose.header.stamp
+        ns = stamp.sec * 1_000_000_000 + stamp.nanosec - 1_000_000
+        stamp.sec, stamp.nanosec = divmod(ns, 1_000_000_000)
+        goal.behavior_tree = self._nav_bt
+        x, y = pose.pose.position.x, pose.pose.position.y
+        if preempt:
+            self._node.get_logger().info('new goal for the navigation: tag at (%.2f, %.2f) in %s'
+                                         % (x, y, self._goal_frame))
+        else:
+            self._node.get_logger().info('starting navigation to the tag (%.2f, %.2f) in %s'
+                                         % (x, y, self._goal_frame))
         future = self._nav_client.send_goal_async(goal)
-        future.add_done_callback(lambda f: self._on_goal_response(f, False))
+        future.add_done_callback(lambda f: self._on_goal_response(f, preempt))
 
     def _on_goal_response(self, future, preempt):
         try:
