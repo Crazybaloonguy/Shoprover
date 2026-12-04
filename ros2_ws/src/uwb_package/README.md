@@ -140,7 +140,7 @@ ros2 topic echo /goal_update
 |---|---|---|
 | `uwb/status` | `std_msgs/String` | Zustand, z. B. `anchor 0x0001: registered at tag 0x0100`, `ready: …`, `error: …` |
 | `uwb/anchors` | `std_msgs/UInt16MultiArray` | Adressen der beim Tag registrierten Anchors |
-| `goal_update` | `geometry_msgs/PoseStamped` | Position des Tags im festen Frame `goal_frame` (Standard `map`): jede gemessene Position wird sofort per TF mit der aktuellen Pose des Fahrzeugs umgerechnet, dann in diesem Frame mit einem durchlaufenden Kalman-Filter geglättet; gesendet wird alle `publish_period` (0,5 s), also mit allen Runden seitdem (~10 bei 20 Runden/s). Orientierung zeigt vom Fahrzeug zum Tag. Ziel für Nav2 (siehe unten). Fehlt die Transformation, wird der Punkt verworfen und eine Warnung ausgegeben |
+| `goal_update` | `geometry_msgs/PoseStamped` | Position des Tags im festen Frame `goal_frame` (Standard `map`): jede gemessene Position wird sofort per TF mit der aktuellen Pose des Fahrzeugs umgerechnet, dann in diesem Frame mit einem durchlaufenden Kalman-Filter geglättet; gesendet wird höchstens alle `publish_period` (1 s) und nur, wenn sich der Tag seit dem letzten Ziel um mindestens `goal_min_move` (0,3 m) bewegt hat; steht die Person still, kommt kein neues Ziel. Orientierung zeigt vom Fahrzeug zum Tag. Ziel für Nav2 (siehe unten). Fehlt die Transformation, wird der Punkt verworfen und eine Warnung ausgegeben |
 
 `uwb/status` und `uwb/anchors` behalten den letzten Wert (transient local), auch später gestartete Nodes bekommen ihn.
 
@@ -154,7 +154,8 @@ Abstände haben deshalb einen konstanten Fehler.
 | `anchor_addresses` | `[1, 2, 3]` (Launch-File) | Adressen der Anchors, eine pro Modul in der Reihenfolge der CSn-Pins: die erste gehört zu Modul 0 (GPIO8), die zweite zu Modul 1 (GPIO7), die dritte zu Modul 2 (GPIO16) |
 | `goal_frame` | `map` | fester Frame, in dem das Ziel für Nav2 gesendet wird (globaler Frame von Nav2) |
 | `goal_topic` | `goal_update` | Topic des Ziels für Nav2 |
-| `publish_period` | `0.5` | Sekunden zwischen zwei Zielen auf `goal_topic`; der Filter läuft dazwischen bei jeder Runde mit |
+| `publish_period` | `1.0` | mindestens so viele Sekunden zwischen zwei Zielen auf `goal_topic` (Nav2 plant ohnehin 1×/s neu); der Filter läuft dazwischen bei jeder Runde mit |
+| `goal_min_move` | `0.3` | neues Ziel nur, wenn sich der Tag seit dem letzten Ziel mindestens so weit (m) bewegt hat |
 | `anchor_positions` | siehe Launch-File | Position jedes Anchors in m relativ zum Fahrzeug als flache Liste `[x0, y0, x1, y1, …]`, gleiche Reihenfolge wie `anchor_addresses`; alle Werte als Float (`0.0`, nicht `0`) |
 
 Note: Die Anchors müssen alle auf gleicher Höhe sitzen. Die Höhe des Tags über den Anchors (Tag an einer Person, Rover
@@ -200,7 +201,7 @@ durch den neuesten Punkt, ohne die Navigation neu zu starten.
 
 Abstand ändern: `distance` bei `TruncatePath` in `follow_tag.xml`, danach `colcon build`.
 
-Zusätzlich schickt der Node das Ziel erneut als `NavigateToPose`, sobald der Tag sich 0,3 m (`NAV_RESEND` in
+Zusätzlich schickt der Node das Ziel erneut als `NavigateToPose`, sobald der Tag sich 1 m (`NAV_RESEND` in
 `uwb_publisher.py`) vom zuletzt gesendeten Ziel entfernt hat. Nav2 übernimmt es in die laufende Navigation
 (Preemption, gleicher Behavior Tree), das alte Goal endet dabei als `aborted`. So folgt der Rover auch dann,
 wenn der `GoalUpdater` die Ziele nicht übernimmt. Im Log: `new goal for the navigation: tag at (…)`.

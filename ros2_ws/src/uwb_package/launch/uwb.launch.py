@@ -30,9 +30,12 @@ def generate_launch_description():
                 # navigation_bt: other behavior tree, empty = follow_tag.xml.
                 'start_navigation': True,
                 'navigation_bt': '',
-                # Seconds between two goals; the filter runs on every round
-                # in between (~10 rounds at 20 rounds/s).
-                'publish_period': 0.5,
+                # Min. seconds between two goals (Nav2 replans 1x/s); the
+                # filter runs on every round in between.
+                'publish_period': 3.0,
+                # New goal only if the tag moved at least this far (m) since
+                # the last one; a person standing still sends nothing.
+                'goal_min_move': 0.5,
             }],
         ),
     ])

@@ -12,8 +12,8 @@ the vehicle) is computed by trilateration (the unknown height of the tag
 is estimated on the way, see get_coordinates) and transformed into the
 fixed frame goal_frame with the current pose of the vehicle (TF). There it
 goes through a Kalman filter after every round; every publish_period the
-filtered position is published on goal_update (goal for Nav2), so it is
-based on all rounds since (~10 at 20 rounds/s). The DW3000s are driven by
+filtered position is published on goal_update (goal for Nav2), but only if
+the tag moved at least goal_min_move since the last published goal. The DW3000s are driven by
 their interrupts (see uwb_driver.py); a worker thread sleeps until they
 deliver a result, so the node keeps spinning while it waits for the tag. Progress
 and results go out through UwbPublisher.
@@ -26,8 +26,11 @@ Parameters:
   goal_frame        fixed frame the goal for Nav2 is published in (default map,
                     the global frame of Nav2 with AMCL)
   goal_topic        topic of the goal for Nav2 (default goal_update, the topic
-                    the GoalUpdater in Nav2's follow_point.xml listens on)
-  publish_period    s between two goals on goal_topic (default 0.5)
+                    the GoalUpdater in the behavior tree listens on)
+  publish_period    min. s between two goals on goal_topic (default 1.0, Nav2
+                    replans once per second anyway)
+  goal_min_move     m the tag must have moved since the last goal for a new
+                    one (default 0.3)
   start_navigation  start NavigateToPose with the first goal (default true)
   navigation_bt     behavior tree for NavigateToPose (default empty =
                     behavior_trees/follow_tag.xml of this package)
@@ -67,7 +70,8 @@ class UwbNode(Node):
         self.declare_parameter('anchor_positions', [0.0, 0.0])
         self.declare_parameter('goal_frame', 'map')
         self.declare_parameter('goal_topic', 'goal_update')
-        self.declare_parameter('publish_period', 0.5)
+        self.declare_parameter('publish_period', 3.0)
+        self.declare_parameter('goal_min_move', 0.3)
         self.declare_parameter('start_navigation', True)
         self.declare_parameter('navigation_bt', '')
         self._publish_period = float(self.get_parameter('publish_period').value)
@@ -76,7 +80,8 @@ class UwbNode(Node):
                                           goal_frame=self.get_parameter('goal_frame').value,
                                           goal_topic=self.get_parameter('goal_topic').value,
                                           start_navigation=self.get_parameter('start_navigation').value,
-                                          navigation_bt=self.get_parameter('navigation_bt').value)
+                                          navigation_bt=self.get_parameter('navigation_bt').value,
+                                          goal_min_move=float(self.get_parameter('goal_min_move').value))
         self._h2 = 0.0              # estimated (height of the tag above the anchors)^2, m^2
         self._height_rounds = 0
         self._kf_pos = None         # Kalman filter: estimated (x, y) in goal_frame, None = no point yet

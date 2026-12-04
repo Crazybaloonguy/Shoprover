@@ -47,15 +47,18 @@ from tf2_ros import Buffer, TransformListener
 class UwbPublisher:
 
     NAV_RETRY = 2.0     # s, earliest restart of the navigation after it ended
-    NAV_RESEND = 0.3    # m, the tag moved this far from the last goal -> send it to Nav2 as a new goal
+    NAV_RESEND = 1.0    # m, the tag moved this far from the last NavigateToPose goal -> send a
+                        # new one (backup; normally the GoalUpdater takes goal_update)
 
     _STATUS = {0: 'unknown', 1: 'accepted', 2: 'executing', 3: 'canceling',
                4: 'succeeded', 5: 'canceled', 6: 'aborted'}
 
     def __init__(self, node, goal_frame='map', goal_topic='goal_update',
-                 start_navigation=True, navigation_bt=''):
+                 start_navigation=True, navigation_bt='', goal_min_move=0.3):
         self._node = node
         self._goal_frame = goal_frame
+        self._goal_min_move = goal_min_move     # m, publish only if the tag moved this far
+        self._goal_last = None                  # (x, y) of the last goal published on goal_topic
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self._anchors_pub = node.create_publisher(UInt16MultiArray, 'uwb/anchors', latched)
         self._goal_pub = node.create_publisher(PoseStamped, goal_topic, 10)
@@ -122,7 +125,14 @@ class UwbPublisher:
         return tag, (t.x, t.y)
 
     def publish_goal(self, tag, vehicle):
-        """tag, vehicle: (x, y) in goal_frame; orientation points from the vehicle to the tag"""
+        """
+        tag, vehicle: (x, y) in goal_frame; orientation points from the vehicle to the tag.
+        Published only if the tag moved >= goal_min_move since the last published
+        goal: a person standing still gives no new goals (no replanning, no jitter).
+        Returns True if published.
+        """
+        moved = (self._goal_last is None or
+                 math.hypot(tag[0] - self._goal_last[0], tag[1] - self._goal_last[1]) >= self._goal_min_move)
         msg = PoseStamped()
         msg.header.frame_id = self._goal_frame
         msg.header.stamp = self._node.get_clock().now().to_msg()
@@ -130,8 +140,11 @@ class UwbPublisher:
         yaw = math.atan2(tag[1] - vehicle[1], tag[0] - vehicle[0])
         msg.pose.orientation.z = math.sin(yaw / 2.0)
         msg.pose.orientation.w = math.cos(yaw / 2.0)
-        self._goal_pub.publish(msg)
-        self._ensure_navigation(msg)
+        if moved:
+            self._goal_pub.publish(msg)
+            self._goal_last = (tag[0], tag[1])
+        self._ensure_navigation(msg)    # also when not moved: restarts an ended navigation
+        return moved
 
     # --- navigation -------------------------------------------------------
 
