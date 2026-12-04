@@ -1,0 +1,42 @@
+<!--
+  Follow the UWB tag (person) with Nav2. Based on Nav2's follow_point.xml,
+  changed for the Shoprover (footprint 1.70 m x 0.70 m, base_link in the middle):
+
+  - Once per second: take the newest goal from goal_update (GoalUpdater),
+    plan a path to it and cut off the last TRUNCATE m (TruncatePath).
+    1.6 m = 0.85 m half the rover length + ~0.45 m inflation + reserve:
+    the front of the rover stops about 0.75 m before the person. Change
+    distance below to stop nearer / further away.
+  - Planning fails (e.g. the goal lies in the person, seen by the lidar):
+    ForceSuccess, the rover keeps driving the last path. Nav2's follow_point
+    would abort the whole navigation here.
+  - FollowPath fails (e.g. the controller sees a collision ahead): wait 1 s
+    and drive on (RecoveryNode + Wait) instead of aborting.
+
+  Used by uwb_node as behavior_tree of its NavigateToPose goal (parameter
+  navigation_bt, empty = this file). Nav2 config does not have to change.
+-->
+<root BTCPP_format="4" main_tree_to_execute="FollowTag">
+  <BehaviorTree ID="FollowTag">
+    <PipelineSequence name="FollowWithReplanning">
+      <RateController hz="1.0">
+        <ForceSuccess>
+          <Sequence name="PlanToTag">
+            <GoalUpdater input_goal="{goal}" output_goal="{updated_goal}">
+              <ComputePathToPose goal="{updated_goal}" path="{path}" planner_id="GridBased"
+                                 error_code_id="{compute_path_error_code}"/>
+            </GoalUpdater>
+            <TruncatePath distance="1.6" input_path="{path}" output_path="{truncated_path}"/>
+          </Sequence>
+        </ForceSuccess>
+      </RateController>
+      <RecoveryNode number_of_retries="100000" name="FollowRecovery">
+        <KeepRunningUntilFailure>
+          <FollowPath path="{truncated_path}" controller_id="FollowPath"
+                      error_code_id="{follow_path_error_code}"/>
+        </KeepRunningUntilFailure>
+        <Wait wait_duration="1.0"/>
+      </RecoveryNode>
+    </PipelineSequence>
+  </BehaviorTree>
+</root>

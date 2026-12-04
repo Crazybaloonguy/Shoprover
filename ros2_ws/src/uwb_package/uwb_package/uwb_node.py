@@ -29,8 +29,8 @@ Parameters:
                     the GoalUpdater in Nav2's follow_point.xml listens on)
   publish_period    s between two goals on goal_topic (default 0.5)
   start_navigation  start NavigateToPose with the first goal (default true)
-  navigation_bt     behavior tree for NavigateToPose (default empty = Nav2's
-                    follow_point.xml)
+  navigation_bt     behavior tree for NavigateToPose (default empty =
+                    behavior_trees/follow_tag.xml of this package)
 """
 
 import math

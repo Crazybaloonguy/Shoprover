@@ -22,12 +22,12 @@ def generate_launch_description():
                 # must wait for as many anchors.
                 'anchor_addresses': [1, 2, 3],
                 'anchor_positions': [0.52, 0.255,   0.52, -0.255,   -0.52, 0.18],   # x0,y0, x1,y1, x2,y2
-                # Goal for Nav2 (follow_point.xml): fixed frame and topic.
+                # Goal for Nav2 (behavior_trees/follow_tag.xml): fixed frame and topic.
                 # map = global frame of Nav2 with AMCL (start.sh).
                 'goal_frame': 'map',
                 'goal_topic': 'goal_update',
-                # Start NavigateToPose with follow_point.xml by itself;
-                # navigation_bt: other behavior tree, empty = follow_point.xml.
+                # Start NavigateToPose with follow_tag.xml by itself;
+                # navigation_bt: other behavior tree, empty = follow_tag.xml.
                 'start_navigation': True,
                 'navigation_bt': '',
                 # Seconds between two goals; the filter runs on every round

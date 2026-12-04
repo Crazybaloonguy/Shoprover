@@ -7,12 +7,14 @@ Topics:
   goal_update   geometry_msgs/PoseStamped  position of the tag in a fixed frame
                                            (parameter goal_frame, e.g. map or odom);
                                            orientation points from the vehicle to the tag.
-                                           Goal for the GoalUpdater of Nav2's follow_point.xml
-                                           behavior tree (topic name: parameter goal_topic)
+                                           Goal for the GoalUpdater in the behavior tree
+                                           (topic name: parameter goal_topic)
 
 Action (client):
   navigate_to_pose  nav2_msgs/NavigateToPose  started with the first goal, with the
-                                              behavior tree follow_point.xml (field
+                                              behavior tree behavior_trees/follow_tag.xml
+                                              of this package (based on Nav2's
+                                              follow_point.xml; field
                                               behavior_tree of the goal, so the Nav2
                                               config does not have to change). The tree
                                               keeps running and takes every new goal from
@@ -45,6 +47,7 @@ from tf2_ros import Buffer, TransformListener
 class UwbPublisher:
 
     NAV_RETRY = 2.0     # s, earliest restart of the navigation after it ended
+    NAV_RESEND = 0.3    # m, the tag moved this far from the last goal -> send it to Nav2 as a new goal
 
     _STATUS = {0: 'unknown', 1: 'accepted', 2: 'executing', 3: 'canceling',
                4: 'succeeded', 5: 'canceled', 6: 'aborted'}
@@ -65,10 +68,11 @@ class UwbPublisher:
         self._nav_client = None
         self._nav_goal = None           # ClientGoalHandle of the running navigation
         self._nav_pending = False       # goal sent, answer not there yet
+        self._nav_sent = None           # (x, y) of the last goal sent to Nav2
         self._nav_ended = -math.inf     # time.monotonic() when the last navigation ended
         self._nav_closed = False        # node is shutting down: no new navigation
         if start_navigation:
-            self._nav_bt = navigation_bt or self._follow_point_bt()
+            self._nav_bt = navigation_bt or self._follow_tag_bt()
             if self._nav_bt:
                 from nav2_msgs.action import NavigateToPose
                 from rclpy.action import ActionClient
@@ -76,13 +80,14 @@ class UwbPublisher:
                 self._nav_client = ActionClient(node, NavigateToPose, 'navigate_to_pose')
                 node.get_logger().info('navigation: NavigateToPose with %s' % self._nav_bt)
 
-    def _follow_point_bt(self):
+    def _follow_tag_bt(self):
+        """behavior_trees/follow_tag.xml of this package (installed by setup.py)"""
         try:
             from ament_index_python.packages import get_package_share_directory
-            path = os.path.join(get_package_share_directory('nav2_bt_navigator'),
-                                'behavior_trees', 'follow_point.xml')
+            path = os.path.join(get_package_share_directory('uwb_package'),
+                                'behavior_trees', 'follow_tag.xml')
         except Exception as e:
-            self._node.get_logger().error('nav2_bt_navigator not found, navigation is not started: %s' % e)
+            self._node.get_logger().error('uwb_package share not found, navigation is not started: %s' % e)
             return ''
         if not os.path.isfile(path):
             self._node.get_logger().error('%s missing, navigation is not started' % path)
@@ -131,12 +136,26 @@ class UwbPublisher:
     # --- navigation -------------------------------------------------------
 
     def _ensure_navigation(self, pose):
-        """Start NavigateToPose (follow_point.xml) with pose if none is running."""
+        """
+        Send pose to Nav2 as NavigateToPose goal (follow_tag.xml):
+        - no navigation running: start one (at most every NAV_RETRY s)
+        - navigation running and the tag moved >= NAV_RESEND since the last
+          goal: send the new goal; bt_navigator takes it over in the running
+          navigation (preemption, same behavior tree), the old goal ends as
+          aborted. Does not rely on the GoalUpdater alone.
+        """
         if self._nav_client is None:
             return
+        x, y = pose.pose.position.x, pose.pose.position.y
         with self._nav_lock:
-            if (self._nav_closed or self._nav_goal is not None or self._nav_pending
-                    or time.monotonic() - self._nav_ended < self.NAV_RETRY):
+            if self._nav_closed or self._nav_pending:
+                return
+            running = self._nav_goal is not None
+            if running:
+                last = self._nav_sent
+                if last is not None and math.hypot(x - last[0], y - last[1]) < self.NAV_RESEND:
+                    return
+            elif time.monotonic() - self._nav_ended < self.NAV_RETRY:
                 return
             if not self._nav_client.server_is_ready():
                 self._node.get_logger().warning('navigate_to_pose not available (is Nav2 running?), '
@@ -146,12 +165,17 @@ class UwbPublisher:
             goal.pose = pose
             goal.behavior_tree = self._nav_bt
             self._nav_pending = True
-        self._node.get_logger().info('starting navigation to the tag (%.2f, %.2f) in %s'
-                                     % (pose.pose.position.x, pose.pose.position.y, self._goal_frame))
+            self._nav_sent = (x, y)
+        if running:
+            self._node.get_logger().info('new goal for the navigation: tag at (%.2f, %.2f) in %s'
+                                         % (x, y, self._goal_frame))
+        else:
+            self._node.get_logger().info('starting navigation to the tag (%.2f, %.2f) in %s'
+                                         % (x, y, self._goal_frame))
         future = self._nav_client.send_goal_async(goal)
-        future.add_done_callback(self._on_goal_response)
+        future.add_done_callback(lambda f: self._on_goal_response(f, running))
 
-    def _on_goal_response(self, future):
+    def _on_goal_response(self, future, preempt):
         try:
             handle = future.result()
         except Exception as e:
@@ -161,24 +185,31 @@ class UwbPublisher:
         with self._nav_lock:
             self._nav_pending = False
             if handle is None or not handle.accepted:
-                self._nav_ended = time.monotonic()
-                self._node.get_logger().warning('navigation rejected by Nav2%s'
+                if not preempt:
+                    self._nav_ended = time.monotonic()
+                self._node.get_logger().warning('goal rejected by Nav2%s'
                                                 % (': %s' % error if error else ''))
                 return
-            self._nav_goal = handle
+            self._nav_goal = handle      # a preempted old goal is forgotten (see _on_result)
             closed = self._nav_closed
-        self._node.get_logger().info('navigation started (%s)' % os.path.basename(self._nav_bt))
+        if not preempt:
+            self._node.get_logger().info('navigation started (%s)' % os.path.basename(self._nav_bt))
         if closed:                       # shutdown came while the goal was on its way
             handle.cancel_goal_async()
             return
-        handle.get_result_async().add_done_callback(self._on_result)
+        handle.get_result_async().add_done_callback(lambda f: self._on_result(f, handle))
 
-    def _on_result(self, future):
+    def _on_result(self, future, handle):
         try:
             status = future.result().status
         except Exception:
             status = 0
         with self._nav_lock:
+            if handle is not self._nav_goal or self._nav_pending:
+                # replaced by a newer goal (preemption): the navigation goes on
+                if handle is self._nav_goal:
+                    self._nav_goal = None
+                return
             self._nav_goal = None
             self._nav_ended = time.monotonic()
             closed = self._nav_closed

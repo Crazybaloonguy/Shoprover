@@ -183,11 +183,27 @@ python3 -m uwb_package.examples.ex_05a_ds_twr_initiator     # Initiator, Gegense
 ## Nav2: dem Tag folgen
 
 Der Node startet die Navigation selbst: Mit dem ersten Ziel schickt er ein `NavigateToPose` an Nav2, mit dem
-Behavior Tree `follow_point.xml` von Nav2 (Feld `behavior_tree` im Goal, an der Nav2-Konfiguration muss nichts
-geändert werden). Danach sendet er jedes neue Ziel auf `goal_update`. Darauf hört der `GoalUpdater` in
-`follow_point.xml`: Er ersetzt das Ziel der laufenden Navigation durch den neuesten Punkt, ohne die Navigation
-neu zu starten. Der Roboter plant jede Sekunde neu (`RateController`) und hält etwa 1 m vor dem Tag an
-(`TruncatePath`).
+Behavior Tree [`behavior_trees/follow_tag.xml`](behavior_trees/follow_tag.xml) aus diesem Paket (Feld
+`behavior_tree` im Goal, an der Nav2-Konfiguration muss nichts geändert werden). Danach sendet er jedes neue Ziel
+auf `goal_update`. Darauf hört der `GoalUpdater` im Behavior Tree: Er ersetzt das Ziel der laufenden Navigation
+durch den neuesten Punkt, ohne die Navigation neu zu starten.
+
+`follow_tag.xml` ist eine angepasste Kopie von Nav2s `follow_point.xml`
+(`/opt/ros/jazzy/share/nav2_bt_navigator/behavior_trees/`):
+
+| | `follow_point.xml` (Nav2) | `follow_tag.xml` (hier) |
+|---|---|---|
+| Neu planen | 1×/s | 1×/s |
+| Abstand Mitte Rover – Tag (`TruncatePath distance`) | 1,0 m (Front 0,15 m vor der Person) | 1,6 m (Front ca. 0,75 m vor der Person, Rover 1,70 m lang) |
+| Planung schlägt fehl (z. B. Ziel liegt in der Person, die der Lidar sieht) | Navigation bricht ab | letzter Pfad wird weiter gefahren (`ForceSuccess`) |
+| Controller schlägt fehl (z. B. Kollision voraus) | Navigation bricht ab | 1 s warten, dann weiter (`RecoveryNode` + `Wait`) |
+
+Abstand ändern: `distance` bei `TruncatePath` in `follow_tag.xml`, danach `colcon build`.
+
+Zusätzlich schickt der Node das Ziel erneut als `NavigateToPose`, sobald der Tag sich 0,3 m (`NAV_RESEND` in
+`uwb_publisher.py`) vom zuletzt gesendeten Ziel entfernt hat. Nav2 übernimmt es in die laufende Navigation
+(Preemption, gleicher Behavior Tree), das alte Goal endet dabei als `aborted`. So folgt der Rover auch dann,
+wenn der `GoalUpdater` die Ziele nicht übernimmt. Im Log: `new goal for the navigation: tag at (…)`.
 
 Bricht Nav2 die Navigation ab oder lehnt sie ab, startet der Node sie mit dem nächsten Ziel neu (frühestens
 nach 2 s). Beim Beenden des Nodes (`Strg+C`) bricht er die Navigation ab, der Rover bleibt stehen.
@@ -202,7 +218,7 @@ Im Log:
 
 ```
 [uwb_node]: starting navigation to the tag (2.10, 0.40) in map
-[uwb_node]: navigation started (follow_point.xml)
+[uwb_node]: navigation started (follow_tag.xml)
 ```
 
 Prüfen: `ros2 topic info /goal_update -v` muss einen Subscriber (`bt_navigator`) zeigen.
@@ -210,7 +226,7 @@ Prüfen: `ros2 topic info /goal_update -v` muss einen Subscriber (`bt_navigator`
 | Parameter | Standard | Bedeutung |
 |---|---|---|
 | `start_navigation` | `true` | Navigation selbst starten; `false`: nur auf `goal_update` senden |
-| `navigation_bt` | leer | anderer Behavior Tree statt `follow_point.xml` (absoluter Pfad) |
+| `navigation_bt` | leer | anderer Behavior Tree statt `follow_tag.xml` (absoluter Pfad) |
 
 Note: `goal_frame` muss der globale Frame von Nav2 sein (`map`, siehe `global_frame` in der Nav2-Konfiguration).
 
