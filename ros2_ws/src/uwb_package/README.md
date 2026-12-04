@@ -198,13 +198,13 @@ durch den neuesten Punkt, ohne die Navigation neu zu starten.
 | Abstand Mitte Rover – Tag (`TruncatePath distance`) | 1,0 m (Front 0,15 m vor der Person) | 1,6 m (Front ca. 0,75 m vor der Person, Rover 1,70 m lang) |
 | Planung schlägt fehl (z. B. Ziel liegt in der Person, die der Lidar sieht) | Navigation bricht ab | letzter Pfad wird weiter gefahren (`ForceSuccess`) |
 | Controller schlägt fehl (z. B. Kollision voraus) | Navigation bricht ab | 1 s warten, dann weiter (`RecoveryNode` + `Wait`) |
+| Ende des Pfads erreicht (Rover nah genug am Tag) | `FollowPath` startet sofort neu, Schleife (`Reached the goal!` viele Male pro Sekunde) | 1 s warten, dann mit dem neuesten Pfad weiter (`Wait`) |
 
 Abstand ändern: `distance` bei `TruncatePath` in `follow_tag.xml`, danach `colcon build`.
 
-Zusätzlich schickt der Node das Ziel erneut als `NavigateToPose`, sobald der Tag sich 1 m (`NAV_RESEND` in
-`uwb_publisher.py`) vom zuletzt gesendeten Ziel entfernt hat. Nav2 übernimmt es in die laufende Navigation
-(Preemption, gleicher Behavior Tree), das alte Goal endet dabei als `aborted`. So folgt der Rover auch dann,
-wenn der `GoalUpdater` die Ziele nicht übernimmt. Im Log: `new goal for the navigation: tag at (…)`.
+Das Ziel der Navigation (`NavigateToPose`) bekommt einen Zeitstempel 1 ms vor dem ersten `goal_update`. Der
+`GoalUpdater` übernimmt nur Ziele, die neuer sind als das Ziel der Navigation; bei gleichem Zeitstempel
+würde er bei jedem Durchlauf `The timestamp of the received goal ... is older than the current goal` melden.
 
 Bricht Nav2 die Navigation ab oder lehnt sie ab, startet der Node sie mit dem nächsten Ziel neu (frühestens
 nach 2 s). Beim Beenden des Nodes (`Strg+C`) bricht er die Navigation ab, der Rover bleibt stehen.

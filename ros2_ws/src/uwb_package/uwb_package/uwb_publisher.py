@@ -32,6 +32,7 @@ vehicle at that moment; the filter then runs on positions in the fixed frame.
 The stamp of the goal is the current time, because the GoalUpdater ignores
 goals older than the current one.
 """
+import copy
 import math
 import os
 import threading
@@ -47,8 +48,6 @@ from tf2_ros import Buffer, TransformListener
 class UwbPublisher:
 
     NAV_RETRY = 2.0     # s, earliest restart of the navigation after it ended
-    NAV_RESEND = 1.0    # m, the tag moved this far from the last NavigateToPose goal -> send a
-                        # new one (backup; normally the GoalUpdater takes goal_update)
 
     _STATUS = {0: 'unknown', 1: 'accepted', 2: 'executing', 3: 'canceling',
                4: 'succeeded', 5: 'canceled', 6: 'aborted'}
@@ -71,7 +70,6 @@ class UwbPublisher:
         self._nav_client = None
         self._nav_goal = None           # ClientGoalHandle of the running navigation
         self._nav_pending = False       # goal sent, answer not there yet
-        self._nav_sent = None           # (x, y) of the last goal sent to Nav2
         self._nav_ended = -math.inf     # time.monotonic() when the last navigation ended
         self._nav_closed = False        # node is shutting down: no new navigation
         if start_navigation:
@@ -150,43 +148,38 @@ class UwbPublisher:
 
     def _ensure_navigation(self, pose):
         """
-        Send pose to Nav2 as NavigateToPose goal (follow_tag.xml):
-        - no navigation running: start one (at most every NAV_RETRY s)
-        - navigation running and the tag moved >= NAV_RESEND since the last
-          goal: send the new goal; bt_navigator takes it over in the running
-          navigation (preemption, same behavior tree), the old goal ends as
-          aborted. Does not rely on the GoalUpdater alone.
+        No navigation running: start NavigateToPose (follow_tag.xml) with pose,
+        at most every NAV_RETRY s. A running navigation gets its new goals only
+        from goal_update (GoalUpdater), no new action goals.
+
+        The action goal gets a stamp 1 ms before pose's: the GoalUpdater only
+        takes a goal from goal_update that is NEWER than the action goal. With
+        the same stamp (same message on both ways) it would warn "timestamp of
+        the received goal is older than the current goal" on every tick until
+        the next goal_update.
         """
         if self._nav_client is None:
             return
         x, y = pose.pose.position.x, pose.pose.position.y
         with self._nav_lock:
-            if self._nav_closed or self._nav_pending:
-                return
-            running = self._nav_goal is not None
-            if running:
-                last = self._nav_sent
-                if last is not None and math.hypot(x - last[0], y - last[1]) < self.NAV_RESEND:
-                    return
-            elif time.monotonic() - self._nav_ended < self.NAV_RETRY:
+            if (self._nav_closed or self._nav_pending or self._nav_goal is not None
+                    or time.monotonic() - self._nav_ended < self.NAV_RETRY):
                 return
             if not self._nav_client.server_is_ready():
                 self._node.get_logger().warning('navigate_to_pose not available (is Nav2 running?), '
                                                 'navigation not started', throttle_duration_sec=5.0)
                 return
             goal = self._NavigateToPose.Goal()
-            goal.pose = pose
+            goal.pose = copy.deepcopy(pose)
+            stamp = goal.pose.header.stamp
+            ns = stamp.sec * 1_000_000_000 + stamp.nanosec - 1_000_000
+            stamp.sec, stamp.nanosec = divmod(ns, 1_000_000_000)
             goal.behavior_tree = self._nav_bt
             self._nav_pending = True
-            self._nav_sent = (x, y)
-        if running:
-            self._node.get_logger().info('new goal for the navigation: tag at (%.2f, %.2f) in %s'
-                                         % (x, y, self._goal_frame))
-        else:
-            self._node.get_logger().info('starting navigation to the tag (%.2f, %.2f) in %s'
-                                         % (x, y, self._goal_frame))
+        self._node.get_logger().info('starting navigation to the tag (%.2f, %.2f) in %s'
+                                     % (x, y, self._goal_frame))
         future = self._nav_client.send_goal_async(goal)
-        future.add_done_callback(lambda f: self._on_goal_response(f, running))
+        future.add_done_callback(lambda f: self._on_goal_response(f, False))
 
     def _on_goal_response(self, future, preempt):
         try:

@@ -12,6 +12,9 @@
     would abort the whole navigation here.
   - FollowPath fails (e.g. the controller sees a collision ahead): wait 1 s
     and drive on (RecoveryNode + Wait) instead of aborting.
+  - End of the path reached (rover is close enough to the tag): wait 1 s,
+    then FollowPath again with the newest path. Nav2's follow_point restarts
+    FollowPath at once, in a loop ("Reached the goal!" many times per second).
 
   Used by uwb_node as behavior_tree of its NavigateToPose goal (parameter
   navigation_bt, empty = this file). Nav2 config does not have to change.
@@ -32,8 +35,14 @@
       </RateController>
       <RecoveryNode number_of_retries="100000" name="FollowRecovery">
         <KeepRunningUntilFailure>
-          <FollowPath path="{truncated_path}" controller_id="FollowPath"
-                      error_code_id="{follow_path_error_code}"/>
+          <Sequence name="FollowThenPause">
+            <FollowPath path="{truncated_path}" controller_id="FollowPath"
+                        error_code_id="{follow_path_error_code}"/>
+            <!-- end of the path reached: pause before FollowPath starts again.
+                 Without it, FollowPath restarts at once with the same path
+                 ("Reached the goal!" ~50x/s, high CPU load on the Pi). -->
+            <Wait wait_duration="1.0"/>
+          </Sequence>
         </KeepRunningUntilFailure>
         <Wait wait_duration="1.0"/>
       </RecoveryNode>
