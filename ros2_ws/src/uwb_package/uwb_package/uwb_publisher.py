@@ -4,8 +4,9 @@ Publishes the data of the UWB anchors to ROS 2 and starts the navigation.
 Topics:
   uwb/anchors   std_msgs/UInt16MultiArray  addresses of the anchors registered
                                            at the tag (latched)
-  goal_update   geometry_msgs/PoseStamped  position of the tag in a fixed frame
-                                           (parameter goal_frame, e.g. map or odom);
+  goal_update   geometry_msgs/PoseStamped  goal in a fixed frame (parameter goal_frame,
+                                           e.g. map or odom): goal_offset before the tag,
+                                           on the line from the vehicle to the tag;
                                            orientation points from the vehicle to the tag.
                                            Goal for the GoalUpdater in the behavior tree
                                            (topic name: parameter goal_topic)
@@ -31,6 +32,12 @@ fixed frame right when it is measured (to_goal_frame), with the pose of the
 vehicle at that moment; the filter then runs on positions in the fixed frame.
 The stamp of the goal is the current time, because the GoalUpdater ignores
 goals older than the current one.
+
+The goal is not the tag itself: the LiDAR sees the person wearing the tag,
+so the tag lies inside an obstacle of the costmap (legs + inflation), and a
+path to it cannot be planned. The goal is therefore goal_offset before the
+tag, towards the vehicle, in free space. The person stays an obstacle: the
+controller and the collision monitor still brake in front of them.
 """
 import copy
 import math
@@ -53,11 +60,13 @@ class UwbPublisher:
                4: 'succeeded', 5: 'canceled', 6: 'aborted'}
 
     def __init__(self, node, goal_frame='map', goal_topic='goal_update',
-                 start_navigation=True, navigation_bt='', goal_min_move=0.3, goal_stop_distance=1.85):
+                 start_navigation=True, navigation_bt='', goal_min_move=0.3, goal_stop_distance=1.85,
+                 goal_offset=1.0):
         self._node = node
         self._goal_frame = goal_frame
         self._goal_min_move = goal_min_move     # m, publish only if the tag moved this far
         self._goal_stop_distance = goal_stop_distance   # m from base_link: tag nearer -> no goals
+        self._goal_offset = max(goal_offset, 0.0)   # m, goal this far before the tag (towards the vehicle)
         self._goal_last = None                  # (x, y) of the last goal published on goal_topic
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self._anchors_pub = node.create_publisher(UInt16MultiArray, 'uwb/anchors', latched)
@@ -125,7 +134,10 @@ class UwbPublisher:
 
     def publish_goal(self, tag, vehicle):
         """
-        tag, vehicle: (x, y) in goal_frame; orientation points from the vehicle to the tag.
+        tag, vehicle: (x, y) in goal_frame. The goal is goal_offset before the
+        tag on the line from the vehicle to the tag (the tag itself lies in the
+        obstacle the person makes in the costmap); orientation points from the
+        vehicle to the tag.
         Published only if the tag moved >= goal_min_move since the last published
         goal: a person standing still gives no new goals (no replanning, no jitter).
         Nothing at all (no goal, no navigation start) while the tag is nearer
@@ -133,17 +145,20 @@ class UwbPublisher:
         enough, it waits until the person walks away again.
         Returns True if published.
         """
-        if math.hypot(tag[0] - vehicle[0], tag[1] - vehicle[1]) < self._goal_stop_distance:
+        dist = math.hypot(tag[0] - vehicle[0], tag[1] - vehicle[1])
+        if dist < self._goal_stop_distance:
             self._node.get_logger().debug('tag within %.2f m of the vehicle, no new goal'
                                           % self._goal_stop_distance)
             return False
         moved = (self._goal_last is None or
                  math.hypot(tag[0] - self._goal_last[0], tag[1] - self._goal_last[1]) >= self._goal_min_move)
+        yaw = math.atan2(tag[1] - vehicle[1], tag[0] - vehicle[0])
+        back = min(self._goal_offset, dist)     # never behind the vehicle
+        goal = (tag[0] - back * math.cos(yaw), tag[1] - back * math.sin(yaw))
         msg = PoseStamped()
         msg.header.frame_id = self._goal_frame
         msg.header.stamp = self._node.get_clock().now().to_msg()
-        msg.pose.position.x, msg.pose.position.y, msg.pose.position.z = float(tag[0]), float(tag[1]), 0.0
-        yaw = math.atan2(tag[1] - vehicle[1], tag[0] - vehicle[0])
+        msg.pose.position.x, msg.pose.position.y, msg.pose.position.z = float(goal[0]), float(goal[1]), 0.0
         msg.pose.orientation.z = math.sin(yaw / 2.0)
         msg.pose.orientation.w = math.cos(yaw / 2.0)
         action = self._claim_navigation(moved)
@@ -205,11 +220,11 @@ class UwbPublisher:
         goal.behavior_tree = self._nav_bt
         x, y = pose.pose.position.x, pose.pose.position.y
         if preempt:
-            self._node.get_logger().info('new goal for the navigation: tag at (%.2f, %.2f) in %s'
-                                         % (x, y, self._goal_frame))
+            self._node.get_logger().info('new goal for the navigation: (%.2f, %.2f) in %s, %.2f m before the tag'
+                                         % (x, y, self._goal_frame, self._goal_offset))
         else:
-            self._node.get_logger().info('starting navigation to the tag (%.2f, %.2f) in %s'
-                                         % (x, y, self._goal_frame))
+            self._node.get_logger().info('starting navigation to (%.2f, %.2f) in %s, %.2f m before the tag'
+                                         % (x, y, self._goal_frame, self._goal_offset))
         future = self._nav_client.send_goal_async(goal)
         future.add_done_callback(lambda f: self._on_goal_response(f, preempt))
 

@@ -40,6 +40,14 @@ def generate_launch_description():
                 # goals until it is further away. Front is 0.85 m ahead of the
                 # middle, so 1.85 = person ~1 m before the front.
                 'goal_stop_distance': 1.85,
+                # Goal this far (m) before the tag, towards the rover: the
+                # LiDAR sees the person, the tag itself lies inside an
+                # obstacle of the costmap and Nav2 could not plan to it.
+                # Must be more than leg radius + footprint half width +
+                # padding (~0.15 + 0.31 + 0.10). offset + TruncatePath in
+                # follow_tag.xml (0.6) = 1.6 m from the person to the middle of
+                # the rover at the end of the path.
+                'goal_offset': 1.0,
             }],
         ),
     ])

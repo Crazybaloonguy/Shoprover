@@ -5,13 +5,20 @@
   - Once per second: take the newest goal (GoalUpdater: from goal_update,
     or the goal of the NavigateToPose action, whichever is newer; uwb_node
     sends every new goal both ways), plan a path to it and cut off the last
-    1.6 m (TruncatePath). 1.6 m = 0.85 m half the rover length + ~0.45 m
-    inflation + reserve: the front of the rover stops about 0.75 m before
-    the person. Change distance below to stop nearer / further away.
+    0.6 m (TruncatePath). The goal is not the tag itself but goal_offset
+    (uwb.launch.py, 1.0 m) before it, in free space: the LiDAR sees the
+    person, the tag lies inside an obstacle of the costmap. offset 1.0 +
+    0.6 = 1.6 m = 0.85 m half the rover length + ~0.45 m inflation +
+    reserve: the front of the rover stops about 0.75 m before the person.
+    Change distance below (or goal_offset) to stop nearer / further away;
+    goal_offset must stay large enough to keep the goal out of the person.
   - Planning or FollowPath fails (goal unreachable, collision ahead, ...):
-    the rover stops, both costmaps are cleared, 1 s wait, then it plans
-    again to the NEWEST goal. It never keeps driving an old path to a point
-    the tag has left. Nav2's follow_point would abort the whole navigation.
+    the rover stops, both costmaps are cleared EXCEPT a 3 m x 3 m square
+    around the rover (stale obstacles further away go, e.g. people that
+    walked off where the LiDAR cannot see them; obstacles next to the rover
+    stay), 1 s wait, then it plans again to the NEWEST goal. It never keeps
+    driving an old path to a point the tag has left. Nav2's follow_point
+    would abort the whole navigation.
   - End of the path reached (rover is close enough to the tag): wait 1 s,
     then FollowPath again with the newest path. Nav2's follow_point restarts
     FollowPath at once, in a loop ("Reached the goal!" many times per second).
@@ -29,7 +36,7 @@
               <ComputePathToPose goal="{updated_goal}" path="{path}" planner_id="GridBased"
                                  error_code_id="{compute_path_error_code}"/>
             </GoalUpdater>
-            <TruncatePath distance="1.6" input_path="{path}" output_path="{truncated_path}"/>
+            <TruncatePath distance="0.6" input_path="{path}" output_path="{truncated_path}"/>
           </Sequence>
         </RateController>
         <KeepRunningUntilFailure>
@@ -43,13 +50,16 @@
           </Sequence>
         </KeepRunningUntilFailure>
       </PipelineSequence>
-      <!-- something failed: rover has stopped; clear stale obstacles
-           (e.g. where the person stood), wait, then plan anew -->
+      <!-- something failed: rover has stopped; clear stale obstacles further
+           away, but keep everything in a 3 m x 3 m square around the rover
+           (reset_distance = side of the square): clearing it would drop real
+           obstacles the LiDAR cannot see right now (blind spots), the next
+           plan could drive into them. Then wait and plan anew. -->
       <Sequence name="Recover">
-        <ClearEntireCostmap name="ClearGlobalCostmap"
-                            service_name="global_costmap/clear_entirely_global_costmap"/>
-        <ClearEntireCostmap name="ClearLocalCostmap"
-                            service_name="local_costmap/clear_entirely_local_costmap"/>
+        <ClearCostmapExceptRegion name="ClearGlobalCostmapExceptRover" reset_distance="3.0"
+                                  service_name="global_costmap/clear_except_global_costmap"/>
+        <ClearCostmapExceptRegion name="ClearLocalCostmapExceptRover" reset_distance="3.0"
+                                  service_name="local_costmap/clear_except_local_costmap"/>
         <Wait wait_duration="1.0"/>
       </Sequence>
     </RecoveryNode>

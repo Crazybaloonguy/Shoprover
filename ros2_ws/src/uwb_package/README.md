@@ -140,7 +140,7 @@ ros2 topic echo /goal_update
 |---|---|---|
 | `uwb/status` | `std_msgs/String` | Zustand, z. B. `anchor 0x0001: registered at tag 0x0100`, `ready: …`, `error: …` |
 | `uwb/anchors` | `std_msgs/UInt16MultiArray` | Adressen der beim Tag registrierten Anchors |
-| `goal_update` | `geometry_msgs/PoseStamped` | Position des Tags im festen Frame `goal_frame` (Standard `map`): jede gemessene Position wird sofort per TF mit der aktuellen Pose des Fahrzeugs umgerechnet, dann in diesem Frame mit einem durchlaufenden Kalman-Filter geglättet; gesendet wird höchstens alle `publish_period` (1 s) und nur, wenn sich der Tag seit dem letzten Ziel um mindestens `goal_min_move` (0,3 m) bewegt hat; steht die Person still, kommt kein neues Ziel. Orientierung zeigt vom Fahrzeug zum Tag. Ziel für Nav2 (siehe unten). Fehlt die Transformation, wird der Punkt verworfen und eine Warnung ausgegeben |
+| `goal_update` | `geometry_msgs/PoseStamped` | Position des Tags im festen Frame `goal_frame` (Standard `map`): jede gemessene Position wird sofort per TF mit der aktuellen Pose des Fahrzeugs umgerechnet, dann in diesem Frame mit einem durchlaufenden Kalman-Filter geglättet; gesendet wird höchstens alle `publish_period` (1 s) und nur, wenn sich der Tag seit dem letzten Ziel um mindestens `goal_min_move` (0,3 m) bewegt hat; steht die Person still, kommt kein neues Ziel. Das Ziel liegt `goal_offset` (1,0 m) vor dem Tag auf der Linie Fahrzeug → Tag, nicht auf dem Tag selbst (siehe Nav2 unten). Orientierung zeigt vom Fahrzeug zum Tag. Ziel für Nav2 (siehe unten). Fehlt die Transformation, wird der Punkt verworfen und eine Warnung ausgegeben |
 
 `uwb/status` und `uwb/anchors` behalten den letzten Wert (transient local), auch später gestartete Nodes bekommen ihn.
 
@@ -157,6 +157,7 @@ Abstände haben deshalb einen konstanten Fehler.
 | `publish_period` | `1.0` | mindestens so viele Sekunden zwischen zwei Zielen auf `goal_topic` (Nav2 plant ohnehin 1×/s neu); der Filter läuft dazwischen bei jeder Runde mit |
 | `goal_min_move` | `0.3` | neues Ziel nur, wenn sich der Tag seit dem letzten Ziel mindestens so weit (m) bewegt hat |
 | `goal_stop_distance` | `1.85` | Abstand Tag – Mitte des Rovers (m), unter dem keine neuen Ziele gesendet werden, bis der Tag wieder weiter weg ist; Front liegt 0,85 m vor der Mitte, 1,85 = Person ca. 1 m vor der Front |
+| `goal_offset` | `1.0` | das Ziel für Nav2 liegt so weit (m) vor dem Tag, Richtung Fahrzeug. Der LiDAR sieht die Person, der Tag liegt in ihrem Hindernis in der Costmap, dorthin kann Nav2 nicht planen. Muss größer sein als Beinradius + halbe Footprint-Breite + Padding (ca. 0,15 + 0,31 + 0,10 m) |
 | `anchor_positions` | siehe Launch-File | Position jedes Anchors in m relativ zum Fahrzeug als flache Liste `[x0, y0, x1, y1, …]`, gleiche Reihenfolge wie `anchor_addresses`; alle Werte als Float (`0.0`, nicht `0`) |
 
 Note: Die Anchors müssen alle auf gleicher Höhe sitzen. Die Höhe des Tags über den Anchors (Tag an einer Person, Rover
@@ -196,11 +197,24 @@ durch den neuesten Punkt, ohne die Navigation neu zu starten.
 | | `follow_point.xml` (Nav2) | `follow_tag.xml` (hier) |
 |---|---|---|
 | Neu planen | 1×/s | 1×/s |
-| Abstand Mitte Rover – Tag (`TruncatePath distance`) | 1,0 m (Front 0,15 m vor der Person) | 1,6 m (Front ca. 0,75 m vor der Person, Rover 1,70 m lang) |
-| Planung oder Controller schlägt fehl (Ziel unerreichbar, Kollision voraus, …) | Navigation bricht ab | Rover hält an, beide Costmaps werden geleert, 1 s warten, dann neu planen zum **neuesten** Ziel (`RecoveryNode`); nie den alten Pfad zu einem verlassenen Punkt weiterfahren |
+| Ziel | Punkt selbst | `goal_offset` (1,0 m) vor dem Tag, im freien Raum |
+| Abstand Mitte Rover – Tag | 1,0 m (`TruncatePath`, Front 0,15 m vor der Person) | 1,6 m = `goal_offset` 1,0 + `TruncatePath` 0,6 (Front ca. 0,75 m vor der Person, Rover 1,70 m lang) |
+| Planung oder Controller schlägt fehl (Ziel unerreichbar, Kollision voraus, …) | Navigation bricht ab | Rover hält an, beide Costmaps werden **außerhalb** eines 3 m × 3 m Quadrats um den Rover geleert (`ClearCostmapExceptRegion`), 1 s warten, dann neu planen zum **neuesten** Ziel (`RecoveryNode`); nie den alten Pfad zu einem verlassenen Punkt weiterfahren |
 | Ende des Pfads erreicht (Rover nah genug am Tag) | `FollowPath` startet sofort neu, Schleife (`Reached the goal!` viele Male pro Sekunde) | 1 s warten, dann mit dem neuesten Pfad weiter (`Wait`) |
 
-Abstand ändern: `distance` bei `TruncatePath` in `follow_tag.xml`, danach `colcon build`.
+Abstand ändern: `distance` bei `TruncatePath` in `follow_tag.xml`, danach `colcon build`. `goal_offset` nicht
+kleiner als ca. 0,6 m machen, sonst liegt das Ziel wieder im Hindernis der Person.
+
+Warum das Ziel vor dem Tag liegt: Der LiDAR sieht die Person, die den Tag trägt. Ihre Beine sind in der Costmap
+ein Hindernis, darum liegen die vom Footprint gesperrten Zellen (halbe Breite + Padding). Ein Ziel auf dem Tag liegt
+also mitten in einem Hindernis, die Planung scheitert (Toleranz des Planers nur 0,5 m) und die Recovery läuft
+ständig. Die Person bleibt absichtlich ein Hindernis: Controller und Collision Monitor bremsen weiter vor ihr, auch
+wenn die UWB-Position einmal danebenliegt.
+
+Warum die Recovery nicht mehr die ganze Costmap leert: Dabei verschwanden auch echte Hindernisse direkt am Rover,
+die der LiDAR gerade nicht sieht (tote Winkel). Jetzt bleibt alles im Quadrat von 3 m um die Mitte des Rovers
+(`reset_distance`) erhalten; weiter entfernte, veraltete Hindernisse (z. B. Leute, die verdeckt weitergegangen
+sind) werden gelöscht.
 
 Jedes neue Ziel geht auf zwei Wegen an Nav2: auf `goal_update` (für den `GoalUpdater`) und als neues
 `NavigateToPose`-Goal, das `bt_navigator` in die laufende Navigation übernimmt (Preemption, das alte Goal endet

@@ -220,5 +220,68 @@ class TestTrilaterationAndFilter(unittest.TestCase):
         self.assertLess(math.hypot(x - true_x, y - true_y), 0.15)
 
 
+class TestGoalOffset(unittest.TestCase):
+    """publish_goal: the goal lies goal_offset before the tag, towards the vehicle."""
+
+    def setUp(self):
+        from uwb_package import uwb_publisher
+        self._module = uwb_publisher
+        self._pose_stamped = uwb_publisher.PoseStamped
+        # stand-in message, works with and without ROS
+        uwb_publisher.PoseStamped = lambda: types.SimpleNamespace(
+            header=types.SimpleNamespace(frame_id='', stamp=None),
+            pose=types.SimpleNamespace(position=types.SimpleNamespace(x=0.0, y=0.0, z=0.0),
+                                       orientation=types.SimpleNamespace(x=0.0, y=0.0, z=0.0, w=1.0)))
+
+    def tearDown(self):
+        self._module.PoseStamped = self._pose_stamped
+
+    def make_publisher(self, goal_offset=1.0, goal_stop_distance=1.85):
+        pub = self._module.UwbPublisher.__new__(self._module.UwbPublisher)  # no ROS
+        pub.sent = []
+        pub._node = types.SimpleNamespace(
+            get_clock=lambda: types.SimpleNamespace(
+                now=lambda: types.SimpleNamespace(to_msg=lambda: None)),
+            get_logger=lambda: types.SimpleNamespace(debug=lambda *a: None))
+        pub._goal_pub = types.SimpleNamespace(publish=pub.sent.append)
+        pub._goal_frame = 'map'
+        pub._goal_min_move, pub._goal_stop_distance = 0.3, goal_stop_distance
+        pub._goal_offset, pub._goal_last = goal_offset, None
+        pub._nav_client = None                               # no navigation
+        return pub
+
+    def test_goal_before_the_tag(self):
+        pub = self.make_publisher()
+        self.assertTrue(pub.publish_goal((3.0, 4.0), (0.0, 0.0)))   # 5 m away
+        p = pub.sent[-1].pose.position
+        self.assertAlmostEqual(p.x, 2.4)
+        self.assertAlmostEqual(p.y, 3.2)
+        self.assertAlmostEqual(math.hypot(3.0 - p.x, 4.0 - p.y), 1.0)
+
+    def test_orientation_points_to_the_tag(self):
+        pub = self.make_publisher()
+        pub.publish_goal((2.0, 5.0), (2.0, 1.0))                     # straight +y
+        o = pub.sent[-1].pose.orientation
+        self.assertAlmostEqual(2.0 * math.atan2(o.z, o.w), math.pi / 2)
+
+    def test_min_move_counts_the_tag_not_the_goal(self):
+        pub = self.make_publisher()
+        pub.publish_goal((5.0, 0.0), (0.0, 0.0))
+        self.assertFalse(pub.publish_goal((5.1, 0.0), (0.0, 0.0)))   # tag moved 0.1 m
+        self.assertTrue(pub.publish_goal((5.4, 0.0), (0.0, 0.0)))    # 0.4 m
+
+    def test_never_behind_the_vehicle(self):
+        pub = self.make_publisher(goal_offset=3.0, goal_stop_distance=0.0)
+        pub.publish_goal((2.0, 0.0), (0.0, 0.0))
+        p = pub.sent[-1].pose.position
+        self.assertAlmostEqual(p.x, 0.0)
+        self.assertAlmostEqual(p.y, 0.0)
+
+    def test_no_goal_within_stop_distance(self):
+        pub = self.make_publisher()
+        self.assertFalse(pub.publish_goal((1.5, 0.0), (0.0, 0.0)))
+        self.assertEqual(pub.sent, [])
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
