@@ -1,6 +1,6 @@
 """
 Tests for the position of the tag in UwbNode: trilateration
-(get_coordinates, with the estimated height of the tag) and the
+(get_coordinates: least squares fit, residual check, 3D anchors) and the
 Kalman filter (kalman). No DW3000, no ROS
 needed: the node object is created without __init__, so no worker
 thread starts and no SPI/GPIO is touched. If rclpy or the message
@@ -14,6 +14,7 @@ Run from ros2_ws/src/uwb_package:
     colcon test --packages-select uwb_package    # from ros2_ws
 """
 
+import collections
 import math
 import os
 import random
@@ -56,18 +57,26 @@ from uwb_package.uwb_node import UwbNode  # noqa: E402
 ANCHORS = [(0.45, 0.0), (-0.5, 0.5), (-0.5, -0.5)]
 
 
-def make_node(anchors=ANCHORS):
+def xyz(anchor):
+    """(x, y) or (x, y, z) -> (x, y, z), z = 0 if not given"""
+    return tuple(anchor) if len(anchor) == 3 else (anchor[0], anchor[1], 0.0)
+
+
+def make_node(anchors=ANCHORS, h=0.0):
+    """anchors: (x, y) or (x, y, z); h: height of the tag the node calculates with (tag_z)"""
     node = UwbNode.__new__(UwbNode)     # skip __init__: no ROS, no hardware
-    node.positions = list(anchors)
-    node._h2, node._height_rounds = 0.0, 0                   # set in __init__
-    node._kf_pos, node._kf_var, node._kf_time, node._kf_drops = None, 0.0, 0.0, 0
+    node.positions = [xyz(a) for a in anchors]               # set in _run
+    node.tag_z, node._residual_drops = h, 0                  # set in __init__ / _run
+    node._kf_pos, node._kf_vel, node._kf_cov = None, (0.0, 0.0), (0.0, 0.0, 0.0)
+    node._kf_time, node._kf_drops = 0.0, 0
+    node._history, node._hampel_fixes = [], 0
     node.get_logger = lambda: types.SimpleNamespace(info=lambda *a: None)
     return node
 
 
 def distances_to(x, y, anchors=ANCHORS, h=0.0):
-    """Exact distances from the point (x, y) to every anchor, tag h higher than the anchors."""
-    return [math.sqrt((x - ax) ** 2 + (y - ay) ** 2 + h * h) for ax, ay in anchors]
+    """Exact distances from the tag at (x, y, h) to every anchor."""
+    return [math.sqrt((x - ax) ** 2 + (y - ay) ** 2 + (h - az) ** 2) for ax, ay, az in map(xyz, anchors)]
 
 
 class TestGetCoordinates(unittest.TestCase):
@@ -83,7 +92,7 @@ class TestGetCoordinates(unittest.TestCase):
 
     def test_tag_on_an_anchor(self):
         node = make_node()
-        pos = node.get_coordinates(distances_to(*ANCHORS[1]))
+        pos = node.get_coordinates(distances_to(ANCHORS[1][0], ANCHORS[1][1]))
         self.assertAlmostEqual(pos[0], ANCHORS[1][0], places=6)
         self.assertAlmostEqual(pos[1], ANCHORS[1][1], places=6)
 
@@ -103,28 +112,143 @@ class TestGetCoordinates(unittest.TestCase):
 
 class TestHeight(unittest.TestCase):
 
-    def test_height_is_estimated_and_position_stays_right(self):
-        # tag 1.1 m above the anchors, noisy distances: after many rounds the
-        # estimated height must be close, the positions must not be biased
-        node = make_node()
-        rng = random.Random(3)
-        true_h, err = 1.1, []
-        for _ in range(500):
-            x, y = rng.uniform(1.5, 4.0), rng.uniform(-1.5, 1.5)
-            d = [di + rng.gauss(0, 0.03) for di in distances_to(x, y, h=true_h)]
-            px, py = node.get_coordinates(d)
-            err.append((px - x, py - y))
-        self.assertAlmostEqual(math.sqrt(node._h2), true_h, delta=0.15)
-        mean_x = sum(e[0] for e in err[100:]) / len(err[100:])
-        mean_y = sum(e[1] for e in err[100:]) / len(err[100:])
-        self.assertLess(math.hypot(mean_x, mean_y), 0.05)
-
     def test_exact_distances_with_height_give_the_true_position(self):
-        node = make_node()
-        for _ in range(UwbNode.HEIGHT_MIN_ROUNDS + 5):     # also after the fit is used
-            pos = node.get_coordinates(distances_to(2.0, 0.5, h=0.9))
-            self.assertAlmostEqual(pos[0], 2.0, places=5)
-            self.assertAlmostEqual(pos[1], 0.5, places=5)
+        node = make_node(h=0.9)
+        pos = node.get_coordinates(distances_to(2.0, 0.5, h=0.9))
+        self.assertAlmostEqual(pos[0], 2.0, places=5)
+        self.assertAlmostEqual(pos[1], 0.5, places=5)
+
+    def test_fit_is_better_than_the_linear_solution(self):
+        # anchors close together as on the rover, noise as measured (2.5 cm):
+        # the least squares fit spreads the errors over all distances, the
+        # linear solution fits every distance exactly (also the wrong ones)
+        anchors = [(0.52, 0.255), (0.52, -0.255), (-0.52, 0.18)]
+        node = make_node(anchors)
+        rng = random.Random(5)
+        err_lin, err_fit = [], []
+        for _ in range(500):
+            x, y = rng.uniform(1.0, 5.0), rng.uniform(-2.0, 2.0)
+            d = [di + rng.gauss(0, 0.025) for di in distances_to(x, y, anchors)]
+            lin, fit = node._trilaterate(d), node.get_coordinates(d)
+            if fit is None:                  # dropped by the residual check (rare)
+                continue
+            err_lin.append(math.hypot(lin[0] - x, lin[1] - y))
+            err_fit.append(math.hypot(fit[0] - x, fit[1] - y))
+        self.assertLess(sum(err_fit), 0.8 * sum(err_lin))
+
+
+ROVER = [(0.52, 0.255), (0.52, -0.255), (-0.52, 0.18)]    # anchor_positions x, y of the launch file
+
+
+class TestResidual(unittest.TestCase):
+
+    def test_one_distance_far_off_drops_the_round(self):
+        # NLOS: the signal to anchor 2 went around a body, 0.5 m too long
+        node = make_node(ROVER)
+        d = distances_to(3.0, 0.5, ROVER)
+        d[2] += 0.5
+        self.assertIsNone(node.get_coordinates(d))
+        self.assertEqual(node._residual_drops, 1)
+
+    def test_normal_rounds_are_kept(self):
+        # noise as measured (2.5 cm) plus +-3 cm left of the offsets, tag up
+        # to 0.5 m higher or lower than assumed: hardly any round dropped
+        node = make_node(ROVER)
+        rng = random.Random(11)
+        rest = [0.03, -0.03, 0.02]
+        for _ in range(1000):
+            x, y = rng.uniform(1.0, 6.0), rng.uniform(-2.0, 2.0)
+            h = rng.uniform(-0.5, 0.5)
+            d = [di + o + rng.gauss(0, 0.025) for di, o in zip(distances_to(x, y, ROVER, h), rest)]
+            node.get_coordinates(d)
+        self.assertLess(node._residual_drops, 10)                # < 1 %
+
+    def test_log_round_is_kept(self):
+        # means of the log (0.68 / 0.74 / 2.00 m) plus the calibrated offsets
+        node = make_node(ROVER)
+        d = [0.6813 + 0.104, 0.7391 + 0.061, 1.9979 - 0.113]
+        x, y = node.get_coordinates(d)
+        self.assertAlmostEqual(x, 1.30, delta=0.03)
+        self.assertAlmostEqual(y, 0.0, delta=0.03)
+
+
+class TestAnchors3D(unittest.TestCase):
+
+    def test_anchors_at_different_heights(self):
+        # tag assumed at the mean height of the anchors: exact if it is there
+        anchors = [(0.52, 0.255, 0.30), (0.52, -0.255, 0.30), (-0.52, 0.18, 0.60)]
+        node = make_node(anchors, h=0.40)
+        for x, y in [(2.0, 0.0), (3.0, 1.0), (1.5, -1.0)]:
+            with self.subTest(tag=(x, y)):
+                pos = node.get_coordinates(distances_to(x, y, anchors, h=0.40))
+                self.assertAlmostEqual(pos[0], x, places=5)
+                self.assertAlmostEqual(pos[1], y, places=5)
+                self.assertAlmostEqual(node._trilaterate(distances_to(x, y, anchors, h=0.40))[0], x, places=5)
+
+
+class TestRounds(unittest.TestCase):
+    """_handle_events with scripted events instead of the DW3000s."""
+
+    def run_events(self, events):
+        from uwb_package import uwb_node as un
+        node = make_node(ROVER)
+        node.offsets = [0.0, 0.0, 0.0]
+        node._publish_period = 0.0
+        seen = []
+        node.get_coordinates = lambda d: seen.append(list(d))     # record what is computed
+        node.uwb_publisher = types.SimpleNamespace(to_goal_frame=lambda pos: None)
+        node.get_logger = lambda: types.SimpleNamespace(
+            info=lambda *a, **k: None, debug=lambda *a, **k: None, warning=lambda *a, **k: None)
+        stubs = {   # driver modules need the Pi (fcntl, spidev); only these names are used
+            'uwb_package.driver.ranging': types.SimpleNamespace(
+                take_slack=lambda: (None, 0, 0), POLL_RX_TO_RESP_TX_DLY_UUS=0),
+            'uwb_package.driver.commmunication_utils': types.SimpleNamespace(MSG_TEXT=-1),
+        }
+        import uwb_package.driver as driver_pkg
+        saved_mods = {k: sys.modules.get(k) for k in stubs}
+        saved_attrs = {k.rsplit('.', 1)[1]: getattr(driver_pkg, k.rsplit('.', 1)[1], None) for k in stubs}
+        queue = list(events) + [None]
+        saved_receive = un.uwb_driver.receive_event
+        try:
+            sys.modules.update(stubs)
+            for k, v in stubs.items():
+                setattr(driver_pkg, k.rsplit('.', 1)[1], v)
+            un.uwb_driver.receive_event = lambda: queue.pop(0)
+            node._handle_events([1, 2, 3])
+        finally:
+            un.uwb_driver.receive_event = saved_receive
+            for k, v in saved_mods.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+            for k, v in saved_attrs.items():
+                if v is None:
+                    delattr(driver_pkg, k)
+                else:
+                    setattr(driver_pkg, k, v)
+        return seen
+
+    def test_failed_anchor_does_not_mix_rounds(self):
+        seen = self.run_events([
+            ('range', 0, 0x10, 1.0, ''), ('range', 1, 0x10, 1.1, ''), ('range', 2, 0x10, 1.2, ''),
+            ('range', 0, 0x10, None, 'timeout'),                          # round 2: anchor 0 fails
+            ('range', 1, 0x10, 2.1, ''), ('range', 2, 0x10, 2.2, ''),
+            ('range', 0, 0x10, 3.0, ''), ('range', 1, 0x10, None, 'timeout'),  # round 3: anchor 1 fails
+            ('range', 2, 0x10, 3.2, ''),
+            ('range', 0, 0x10, 4.0, ''), ('range', 1, 0x10, 4.1, ''), ('range', 2, 0x10, 4.2, ''),
+        ])
+        # rounds 2 and 3 dropped; before, 2.1 of round 2 ended up in round 3
+        self.assertEqual(seen, [[1.0, 1.1, 1.2], [4.0, 4.1, 4.2]])
+
+    def test_failed_last_anchor_ends_the_round(self):
+        seen = self.run_events([
+            ('range', 0, 0x10, 1.0, ''), ('range', 1, 0x10, 1.1, ''),
+            ('range', 2, 0x10, None, 'timeout'),                          # round 1: last anchor fails
+            ('range', 2, 0x10, 2.2, ''),                                  # round 2: 0 and 1 missed
+            ('range', 0, 0x10, 3.0, ''), ('range', 1, 0x10, 3.1, ''), ('range', 2, 0x10, 3.2, ''),
+        ])
+        self.assertEqual(seen, [[3.0, 3.1, 3.2]])
 
 
 DT = 0.1    # time between two rounds in the tests, s (~10 rounds/s)
@@ -164,12 +288,29 @@ class TestKalman(unittest.TestCase):
         self.assertLess(filtered_rms, 0.75 * raw_rms)
 
     def test_follows_a_moving_tag(self):
-        # tag walks 0.5 m/s along x: the filter lags behind, but stays close
+        # tag walks 1.4 m/s along x: the velocity model keeps up, no lag
         node = make_node()
-        points = [(1.0 + 0.5 * i * DT, 0.0) for i in range(100)]
+        points = [(1.0 + 1.4 * i * DT, 0.0) for i in range(100)]
         x, _ = run_filter(node, points)[-1]
-        self.assertLess(x, points[-1][0])
-        self.assertGreater(x, points[-1][0] - 0.5)
+        self.assertAlmostEqual(x, points[-1][0], delta=0.05)
+
+    def test_stops_when_the_tag_stops(self):
+        # walks, then stands: the estimate must not run on with the old speed
+        node = make_node()
+        points = [(1.0 + 1.4 * i * DT, 0.0) for i in range(30)]
+        points += [points[-1]] * 30
+        x, _ = run_filter(node, points)[-1]
+        self.assertAlmostEqual(x, points[-1][0], delta=0.05)
+
+    def test_moving_noisy_tag_better_than_without_speed(self):
+        # walking 1.4 m/s with noise 0.13 m: error clearly below the noise
+        node = make_node()
+        rng = random.Random(4)
+        truth = [(1.0 + 1.4 * i * DT, 0.5) for i in range(200)]
+        points = [(x + rng.gauss(0, 0.13), y + rng.gauss(0, 0.13)) for x, y in truth]
+        out = run_filter(node, points)
+        err = [math.hypot(o[0] - p[0], o[1] - p[1]) for o, p in zip(out[20:], truth[20:])]
+        self.assertLess(sum(err) / len(err), 0.12)
 
     def test_long_gap_trusts_the_new_point(self):
         # no point for 30 s (e.g. tag lost): the next point counts almost fully
@@ -196,21 +337,59 @@ class TestKalman(unittest.TestCase):
         self.assertAlmostEqual(x, 10.0)
 
 
-class TestHeightOutlier(unittest.TestCase):
+class TestHampel(unittest.TestCase):
 
-    def test_bad_round_does_not_spoil_the_height(self):
-        node = make_node()
-        for _ in range(30):
-            node.get_coordinates(distances_to(1.5, 0.5, h=0.8))
-        node.get_coordinates([2.0e7, 1.7, 2.0])              # one broken distance
-        self.assertAlmostEqual(math.sqrt(node._h2), 0.8, places=2)
+    def make(self):
+        node = make_node(ROVER)
+        node._history = [collections.deque(maxlen=UwbNode.HAMPEL_WINDOW) for _ in ROVER]
+        return node
+
+    def test_single_jump_is_replaced(self):
+        node = self.make()
+        rng = random.Random(2)
+        for _ in range(10):
+            node.hampel(0, 2.0 + rng.gauss(0, 0.025))
+        self.assertAlmostEqual(node.hampel(0, 2.8), 2.0, delta=0.05)   # reflection: +0.8 m
+        self.assertEqual(node._hampel_fixes, 1)
+
+    def test_normal_noise_passes_unchanged(self):
+        node = self.make()
+        rng = random.Random(3)
+        for _ in range(500):
+            d = 2.0 + rng.gauss(0, 0.025)
+            self.assertEqual(node.hampel(1, d), d)
+        self.assertEqual(node._hampel_fixes, 0)
+
+    def test_walking_tag_passes_unchanged(self):
+        # walks away and back at 1.4 m/s, 10 rounds/s, with noise: nothing replaced
+        node = self.make()
+        rng = random.Random(4)
+        for i in range(400):
+            k = i % 80
+            d = 1.0 + 0.14 * (k if k < 40 else 80 - k) + rng.gauss(0, 0.025)
+            node.hampel(2, d)
+        self.assertEqual(node._hampel_fixes, 0)
+
+    def test_real_change_is_followed(self):
+        # tag really moved 1 m: after half the window the new value counts
+        node = self.make()
+        for _ in range(10):
+            node.hampel(0, 2.0)
+        out = [node.hampel(0, 3.0) for _ in range(UwbNode.HAMPEL_WINDOW)]
+        self.assertEqual(out[-1], 3.0)
+
+    def test_anchors_are_filtered_separately(self):
+        node = self.make()
+        for _ in range(10):
+            node.hampel(0, 2.0)
+        self.assertEqual(node.hampel(1, 5.0), 5.0)
 
 
 class TestTrilaterationAndFilter(unittest.TestCase):
 
     def test_noisy_distances_end_up_near_the_true_position(self):
         # whole chain as in the node: noisy distances -> get_coordinates -> kalman
-        node = make_node()
+        node = make_node(h=0.8)
         rng = random.Random(7)
         true_x, true_y = 1.5, 0.5
         for i in range(50):

@@ -21,7 +21,14 @@ def generate_launch_description():
                 # driver/dw_platform/port.py (GPIO8, GPIO7, GPIO16). The tag
                 # must wait for as many anchors.
                 'anchor_addresses': [1, 2, 3],
-                'anchor_positions': [0.52, 0.255,   0.52, -0.255,   -0.52, 0.18],   # x0,y0, x1,y1, x2,y2
+                # x, y, z per anchor in m relative to base_link (antenna middle).
+                # z: height above base_link; with all anchors at the same
+                # height its value does not matter (tag assumed at that height).
+                'anchor_positions': [0.52, 0.255, 0.0,   0.52, -0.255, 0.0,   -0.52, 0.18, 0.0],
+                # Added to each measured distance (m), same order: true - measured,
+                # mean over a few hundred rounds (debug log, raw values). From
+                # a calibration at ~0.8 m and ~1.9 m; check again at ~3 m.
+                'anchor_offsets': [0.104, 0.061, -0.113],
                 # Goal for Nav2 (behavior_trees/follow_tag.xml): fixed frame and topic.
                 # map = global frame of Nav2 with AMCL (start.sh).
                 'goal_frame': 'map',

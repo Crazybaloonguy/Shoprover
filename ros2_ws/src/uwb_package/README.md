@@ -158,12 +158,39 @@ Abstände haben deshalb einen konstanten Fehler.
 | `goal_min_move` | `0.3` | neues Ziel nur, wenn sich der Tag seit dem letzten Ziel mindestens so weit (m) bewegt hat |
 | `goal_stop_distance` | `1.85` | Abstand Tag – Mitte des Rovers (m), unter dem keine neuen Ziele gesendet werden, bis der Tag wieder weiter weg ist; Front liegt 0,85 m vor der Mitte, 1,85 = Person ca. 1 m vor der Front |
 | `goal_offset` | `1.0` | das Ziel für Nav2 liegt so weit (m) vor dem Tag, Richtung Fahrzeug. Der LiDAR sieht die Person, der Tag liegt in ihrem Hindernis in der Costmap, dorthin kann Nav2 nicht planen. Muss größer sein als Beinradius + halbe Footprint-Breite + Padding (ca. 0,15 + 0,31 + 0,10 m) |
-| `anchor_positions` | siehe Launch-File | Position jedes Anchors in m relativ zum Fahrzeug als flache Liste `[x0, y0, x1, y1, …]`, gleiche Reihenfolge wie `anchor_addresses`; alle Werte als Float (`0.0`, nicht `0`) |
+| `anchor_positions` | siehe Launch-File | Position jedes Anchors (Antennenmitte) in m relativ zu `base_link` als flache Liste `[x0, y0, z0, x1, y1, z1, …]`, gleiche Reihenfolge wie `anchor_addresses`; alle Werte als Float (`0.0`, nicht `0`) |
+| `anchor_offsets` | `[0.0, …]` (Launch: kalibriert) | wird zu jeder gemessenen Distanz addiert (m), ein Wert pro Anchor, gleiche Reihenfolge wie `anchor_addresses`: wahre Distanz − gemessene (Mittel über einige hundert Runden). Gleicht den festen Fehler jedes Moduls aus (Antennen-Delay, ±10 cm) |
 
-Note: Die Anchors müssen alle auf gleicher Höhe sitzen. Die Höhe des Tags über den Anchors (Tag an einer Person, Rover
-niedriger) muss nicht angegeben werden: Der Node schätzt sie laufend aus den Messungen (gleitender Mittelwert,
-alle 50 Runden im Log: `estimated height of the tag above the anchors`) und nutzt sie nach 20 Runden, um die Position
-genauer zu bestimmen (3 Abstände für 2 Unbekannte statt 3 für 3).
+Note: Die Höhe des Tags ist unbekannt und wird als mittlere Höhe der Anchors (z) angenommen. Bei gleich hohen Anchors
+(jetzt) erscheint der Tag dadurch etwa h²/(2·Abstand) zu weit weg (h = echter Höhenunterschied; 0,25 m: 1,6 cm bei 2 m;
+1 m: 25 cm bei 2 m, 12 cm bei 4 m). Schätzen lässt sie sich mit gleich hohen, dicht beieinander liegenden Anchors nicht
+zuverlässig (es bleibt nur der Rest aller Distanzfehler übrig); dafür bräuchte es einen Anchor auf deutlich anderer
+Höhe (≥ 0,3 m, z in `anchor_positions`).
+
+Note: Die Position wird per Least Squares über alle Distanzen bestimmt (Startwert linear). Passt danach eine Distanz
+um mehr als 0,25 m nicht (`MAX_RESIDUAL`, z. B. NLOS: Signal durch einen Körper oder reflektiert), wird die ganze
+Runde verworfen (Anzahl in der Statistik-Zeile alle 5 s: `rounds dropped (residual)`). Mit nur 3 Anchors erkennt das
+zuverlässig nur Fehler am hinteren Anchor (ab ca. 0,3–0,4 m); Fehler an einem der beiden vorderen rechnet der Fit
+großteils in die Position (erst ab ca. 0,8–1 m erkannt). Gegen solche Sprünge hilft danach das Gate des Kalman-Filters,
+richtig erkennen ließe sich NLOS erst mit einem 4. Anchor. Eine Runde, in der ein Anchor ausfällt, wird ganz
+verworfen und nie mit Werten der nächsten Runde gemischt.
+
+Note: Filterkette pro Runde:
+1. **Hampel-Filter pro Anchor** auf den Distanzen (nach `anchor_offsets`): Median der letzten 7 Werte; weicht eine
+   Distanz um mehr als 3 × Streuung (MAD) und mindestens 0,15 m davon ab, wird sie durch den Median ersetzt. Einzelne
+   Sprünge (Reflexion, Signal kurz verdeckt) erreichen die Trilateration so nicht, egal an welchem Anchor; normale
+   Werte gehen unverzögert durch. Hilft vor allem, wenn die Person steht (Simulation: größter Fehler bei Reflexionen
+   über 1–3 Runden 0,25 m statt bis 1,1 m); beim Gehen ist die Streuung im Fenster größer, er greift dann seltener.
+   Statistik-Zeile: `distances replaced (hampel)`.
+2. Least Squares + Restfehler-Check (siehe oben).
+3. **Kalman-Filter mit Geschwindigkeitsmodell** im festen Frame: folgt einer gehenden Person ohne nachzuhinken
+   (Simulation 1,4 m/s: 0,10 m statt 0,19 m mittlerer Fehler). Punkte weiter als 1 m + 2 m/s × Zeit seit dem letzten
+   Punkt von der vorhergesagten Position werden verworfen (Gate); nach 10 verworfenen Punkten in Folge oder 1 s ohne
+   gültigen Punkt startet der Filter neu.
+
+Kalibrieren der `anchor_offsets`: Node mit `--ros-args --log-level uwb_node:=debug` starten, Tag ruhig an einer
+bekannten Stelle halten, einige hundert Runden loggen (`distance to tag ...`, Rohwerte ohne Offset), pro Anchor den
+Mittelwert bilden und `wahre Distanz − Mittelwert` eintragen. Am besten an 2–3 Stellen (z. B. 1 m, 3 m) messen und mitteln.
 
 Note: Der Tag muss auf genau so viele Anchors warten, wie `anchor_addresses` Einträge hat.
 

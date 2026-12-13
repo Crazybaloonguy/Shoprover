@@ -8,10 +8,12 @@ and registers each anchor at the tag (handshake, see driver/handshake.py).
 After that the tag ranges the anchors one after the other (DS-TWR, see
 driver/ranging.py); each anchor computes its distance to the tag. Once
 every anchor has a new distance, the position of the tag (x/y relative to
-the vehicle) is computed by trilateration (the unknown height of the tag
-is estimated on the way, see get_coordinates) and transformed into the
-fixed frame goal_frame with the current pose of the vehicle (TF). There it
-goes through a Kalman filter after every round; every publish_period the
+the vehicle) is computed by trilateration (least squares over all
+distances, see get_coordinates) and transformed into the
+fixed frame goal_frame with the current pose of the vehicle (TF). Before
+that, a Hampel filter per anchor replaces single outliers of the distances
+(see hampel). In the fixed frame the position goes through a Kalman filter
+with a velocity model after every round; every publish_period the
 filtered position is published on goal_update (goal for Nav2), but only if
 the tag moved at least goal_min_move since the last published goal. The DW3000s are driven by
 their interrupts (see uwb_driver.py); a worker thread sleeps until they
@@ -21,8 +23,12 @@ and results go out through UwbPublisher.
 Parameters:
   anchor_addresses  addresses of the anchors, one per DW3000, e.g. [1, 2, 3]
                     (default [1])
-  anchor_positions  x/y of each anchor in m relative to the vehicle, flat:
-                    [x0, y0, x1, y1, ...], same order as anchor_addresses
+  anchor_positions  x/y/z of each anchor in m relative to the vehicle
+                    (base_link), flat: [x0, y0, z0, x1, y1, z1, ...], same
+                    order as anchor_addresses
+  anchor_offsets    m added to each anchor's measured distance (calibration:
+                    true - measured, mean over a few hundred rounds), same
+                    order as anchor_addresses (default all 0.0)
   goal_frame        fixed frame the goal for Nav2 is published in (default map,
                     the global frame of Nav2 with AMCL)
   goal_topic        topic of the goal for Nav2 (default goal_update, the topic
@@ -42,6 +48,7 @@ Parameters:
                     behavior_trees/follow_tag.xml of this package)
 """
 
+import collections
 import math
 import threading
 import time
@@ -57,23 +64,32 @@ from uwb_package.uwb_publisher import UwbPublisher
 class UwbNode(Node):
 
     KALMAN_R = 0.1 ** 2     # measurement noise: variance of one position in m^2 (here +-10 cm)
-    KALMAN_Q = 0.025        # process noise: how much the tag may move, m^2 per second
-                            # (= (0.16 m)^2 in 1 s, (0.035 m)^2 between two rounds at 20/s)
+    KALMAN_Q = 0.2          # process noise: how fast the speed of the tag may change,
+                            # m^2/s^3 (white acceleration; ~0.45 m/s change of speed in 1 s)
+    KALMAN_V0 = 1.0         # variance of the speed at the start, (m/s)^2 (unknown, walking pace)
+    KALMAN_MAX_GAP = 1.0    # s without an accepted point -> the filter starts over at the next one
+                            # (the old speed would carry the estimate far away)
+    HAMPEL_WINDOW = 7       # distances per anchor the median is taken over (~0.5 s at 15 rounds/s)
+    HAMPEL_K = 3.0          # a distance more than K * spread (MAD) from the median is an outlier ...
+    HAMPEL_MIN = 0.15       # m ... but at least this far (the spread of a tag standing still is
+                            # ~1 cm, normal noise must not count as outlier)
     STATS_PERIOD = 5.0      # s between two log lines with the slack of the responses
-    HEIGHT_ALPHA = 0.02     # weight of a new round in the running average of the tag's height
-    HEIGHT_MIN_ROUNDS = 20  # rounds before the estimated height is used
-    FIT_ITERATIONS = 10     # max. Gauss-Newton steps in _fit_with_height
+    FIT_ITERATIONS = 10     # max. Gauss-Newton steps in _fit
+    MAX_RESIDUAL = 0.25     # m, a distance further off than this from the fitted position
+                            # (e.g. NLOS: signal through a body or reflected) -> round dropped
     DISTANCE_MIN = -0.5     # m, plausible distances; outside -> measurement dropped (a broken
     DISTANCE_MAX = 30.0     # exchange can give e.g. 2e7 m, see _handle_events)
-    HEIGHT_MAX = 3.0        # m, rounds whose height^2 is beyond +-HEIGHT_MAX^2 do not count for the height
-    GATE_DIST = 3.0         # m, a point further than this from the filtered position ...
+    GATE_DIST = 1.0         # m, a point further than this from the predicted position ...
     GATE_SPEED = 2.0        # m/s ... plus this times the time since the last point is dropped
+                            # (1 m is possible because the velocity model does not lag behind;
+                            # an error of a front anchor moves the position by metres)
     GATE_MAX_DROPS = 10     # after this many dropped points in a row the filter starts over
 
     def __init__(self):
         super().__init__('uwb_node')
         self.declare_parameter('anchor_addresses', [1])
-        self.declare_parameter('anchor_positions', [0.0, 0.0])
+        self.declare_parameter('anchor_positions', [0.0, 0.0, 0.0])
+        self.declare_parameter('anchor_offsets', [0.0])
         self.declare_parameter('goal_frame', 'map')
         self.declare_parameter('goal_topic', 'goal_update')
         self.declare_parameter('publish_period', 3.0)
@@ -92,11 +108,14 @@ class UwbNode(Node):
                                           goal_min_move=float(self.get_parameter('goal_min_move').value),
                                           goal_stop_distance=float(self.get_parameter('goal_stop_distance').value),
                                           goal_offset=float(self.get_parameter('goal_offset').value))
-        self._h2 = 0.0              # estimated (height of the tag above the anchors)^2, m^2
-        self._height_rounds = 0
+        self.tag_z = 0.0            # assumed height of the tag, m (set in _run, see get_coordinates)
+        self._residual_drops = 0    # rounds dropped by the residual check since the last stats line
+        self._history = []          # last HAMPEL_WINDOW distances of each anchor (see hampel)
+        self._hampel_fixes = 0      # distances replaced by the Hampel filter since the last stats line
         self._kf_pos = None         # Kalman filter: estimated (x, y) in goal_frame, None = no point yet
-        self._kf_var = 0.0          # its variance, m^2 (the same for x and y)
-        self._kf_time = 0.0         # time of the last point, s (time.monotonic)
+        self._kf_vel = (0.0, 0.0)   # estimated speed (vx, vy), m/s
+        self._kf_cov = (0.0, 0.0, 0.0)  # covariance (pos-pos, pos-vel, vel-vel), the same for x and y
+        self._kf_time = 0.0         # time of the last accepted point, s (time.monotonic)
         self._kf_drops = 0          # outliers dropped in a row (see kalman)
         self._stop = threading.Event()
         self._worker = threading.Thread(target=self._run, daemon=True)
@@ -108,11 +127,23 @@ class UwbNode(Node):
             self.get_logger().error('anchor_addresses is empty')
             return
         flat = list(self.get_parameter('anchor_positions').value)
-        if len(flat) != 2 * len(anchors):
-            self.get_logger().error('anchor_positions needs %d values (x, y per anchor), got %d'
-                                    % (2 * len(anchors), len(flat)))
+        if len(flat) != 3 * len(anchors):
+            self.get_logger().error('anchor_positions needs %d values (x, y, z per anchor), got %d'
+                                    % (3 * len(anchors), len(flat)))
             return
-        self.positions = [(flat[i], flat[i + 1]) for i in range(0, len(flat), 2)]
+        self.positions = [(float(flat[i]), float(flat[i + 1]), float(flat[i + 2]))
+                          for i in range(0, len(flat), 3)]
+        # height of the tag unknown: assumed at the mean height of the anchors
+        self.tag_z = sum(p[2] for p in self.positions) / len(self.positions)
+        offsets = [float(o) for o in self.get_parameter('anchor_offsets').value]
+        if offsets == [0.0]:                          # default: not calibrated
+            offsets = [0.0] * len(anchors)
+        if len(offsets) != len(anchors):
+            self.get_logger().error('anchor_offsets needs %d values (one per anchor), got %d'
+                                    % (len(anchors), len(offsets)))
+            return
+        self.offsets = offsets
+        self.get_logger().info('anchor offsets %s m' % ', '.join('%+.3f' % o for o in offsets))
         try:
             self.get_logger().info('initialising %d anchors at addresses %s' % (
                 len(anchors), ', '.join('0x%04X' % a for a in anchors)))
@@ -147,6 +178,7 @@ class UwbNode(Node):
         from uwb_package.driver import ranging
 
         distances = [float('nan')] * len(anchors)
+        self._history = [collections.deque(maxlen=self.HAMPEL_WINDOW) for _ in anchors]
         t_publish = t_stats = time.monotonic()
         rounds = 0                                       # complete rounds since the last stats line
         while True:
@@ -158,16 +190,19 @@ class UwbNode(Node):
                 # slack of the responses: how far POLL_RX_TO_RESP_TX_DLY_UUS could be lowered
                 slack_min, sends, late = ranging.take_slack()
                 self.get_logger().info(
-                    '%.1f rounds/s, response slack min %s us of %.0f us (%d sends, %d late)' % (
-                        rounds / (now - t_stats),
+                    '%.1f rounds/s, %d distances replaced (hampel), %d rounds dropped (residual),'
+                    ' response slack min %s us of %.0f us (%d sends, %d late)' % (
+                        rounds / (now - t_stats), self._hampel_fixes, self._residual_drops,
                         '-' if slack_min is None else '%.0f' % slack_min,
                         ranging.POLL_RX_TO_RESP_TX_DLY_UUS * 512 / 499.2, sends, late))
-                t_stats, rounds = now, 0
+                t_stats, rounds, self._residual_drops, self._hampel_fixes = now, 0, 0, 0
             if event[0] == 'range':
                 _, device, tag_addr, distance, why = event
                 if distance is None:
                     self.get_logger().warning('anchor 0x%04X (DW3000 %d): ranging with tag 0x%04X failed: %s'
                                               % (anchors[device], device, tag_addr, why))
+                    if device == len(anchors) - 1:                   # round over, incomplete:
+                        distances = [float('nan')] * len(anchors)    # do not mix it into the next
                     continue
                 if not self.DISTANCE_MIN <= distance <= self.DISTANCE_MAX:
                     # e.g. a wrong timestamp: one bad distance would throw the
@@ -175,13 +210,23 @@ class UwbNode(Node):
                     self.get_logger().warning('anchor 0x%04X (DW3000 %d): implausible distance %.3g m, dropped'
                                               % (anchors[device], device, distance),
                                               throttle_duration_sec=1.0)
+                    if device == len(anchors) - 1:                   # round over, incomplete
+                        distances = [float('nan')] * len(anchors)
                     continue
-                distances[device] = distance
                 # debug only (about 30 lines/s): --ros-args --log-level uwb_node:=debug
+                # raw value, before anchor_offsets (for calibrating them)
                 self.get_logger().debug('anchor 0x%04X (DW3000 %d): distance to tag 0x%04X: %.2f m'
                                         % (anchors[device], device, tag_addr, distance))
-                if device == len(anchors) - 1 and not any(math.isnan(d) for d in distances):
-                    pos = self.get_coordinates(distances)
+                distances[device] = self.hampel(device, distance + self.offsets[device])
+                if device != len(anchors) - 1:
+                    continue                                         # round not over yet
+                # last anchor: the round is over. Always start a new one after it,
+                # also if an anchor failed: its old distance must not end up in
+                # the next round (mixed rounds = position of no real moment).
+                complete = not any(math.isnan(d) for d in distances)
+                round_distances, distances = distances, [float('nan')] * len(anchors)
+                if complete:
+                    pos = self.get_coordinates(round_distances)
                     # into the fixed frame now, with the pose of the vehicle at this moment
                     fixed = self.uwb_publisher.to_goal_frame(pos) if pos is not None else None
                     if fixed is not None:
@@ -191,7 +236,6 @@ class UwbNode(Node):
                         if now - t_publish >= self._publish_period:  # ... send every publish_period
                             self.uwb_publisher.publish_goal(goal, vehicle)
                             t_publish = now
-                    distances = [float('nan')] * len(anchors)        # start a new round
             else:
                 _, device, (code, src, _, payload) = event
                 if code == cu.MSG_TEXT:
@@ -206,57 +250,76 @@ class UwbNode(Node):
         uwb_driver.shutdown()
         super().destroy_node()
 
+    def hampel(self, device, distance):
+        """
+        Hampel filter over the last HAMPEL_WINDOW distances of one anchor ->
+        the distance, or the median of the window if it is an outlier.
+
+        A distance further than HAMPEL_K * spread (MAD, scaled to a standard
+        deviation) and at least HAMPEL_MIN from the median is replaced by
+        the median: a single jump of one anchor (reflection, signal blocked
+        for a moment) never reaches the trilateration, at whichever anchor
+        (the residual check in _fit misses errors of the front anchors
+        below ~1 m). Normal values pass unchanged, without delay. The raw
+        value goes into the window either way: if the distance really
+        changed (or stays wrong for longer, e.g. a body in between for
+        more than half the window), the median follows after a few rounds.
+        """
+        window = self._history[device]
+        window.append(distance)
+        if len(window) < 3:
+            return distance                      # not enough values yet
+        ordered = sorted(window)
+        median = ordered[len(ordered) // 2]
+        mad = sorted(abs(v - median) for v in window)[len(window) // 2]
+        if abs(distance - median) > max(self.HAMPEL_K * 1.4826 * mad, self.HAMPEL_MIN):
+            self._hampel_fixes += 1
+            return median
+        return distance
+
     def get_coordinates(self, distances):
         """
-        distances: [d, ...] in m (3D, from the anchor to the tag) -> (x, y) of the
-        tag relative to the vehicle, or None
+        distances: [d, ...] in m (3D, from the anchor to the tag, offsets
+        already added) -> (x, y) of the tag relative to the vehicle, or None
+        (no unique solution, or a distance does not fit, see _fit)
 
-        The tag is worn by a person and is higher than the anchors on the
-        vehicle by an unknown h, so d^2 = horizontal distance^2 + h^2.
-        All anchors are assumed to be at the same height.
+        The anchors are at (x, y, z) (anchor_positions); the height of the tag
+        is unknown and taken as tag_z = mean height of the anchors. With all
+        anchors at the same height (now) that is h = 0 and puts the tag about
+        h^2 / (2 * distance) too far away, h = real height difference:
+        h = 0.25 m -> 1.6 cm at 2 m; h = 1 m -> 25 cm at 2 m, 12 cm at 4 m.
 
-        1. _trilaterate: x, y without knowing h (h^2 is the same in every d^2
-           and cancels out). With 3 anchors this is exact for x, y and h, so
-           all the noise of the distances ends up in x, y.
-        2. h^2 is computed from this result and averaged over many rounds
-           (the tag on a person hardly changes its height); nothing has to be
-           measured or configured.
-        3. _fit_with_height: with this h fixed there are 3 distances for only
-           2 unknowns, the least squares fit averages out part of the noise.
+        1. _trilaterate: linear start value. With 3 anchors it fits every
+           distance exactly, also wrong ones: an error of a few cm in one
+           distance moves it by up to a metre with the anchors this close.
+        2. _fit: least squares over all distances: 3 distances for 2
+           unknowns, errors are spread over all of them instead; a distance
+           that still does not fit drops the round.
+
+        The height cannot be estimated with anchors at the same height close
+        together: an estimate is only what is left over of all distance
+        errors (a few cm of offset give anything from 0 to 1 m). That needs
+        an anchor at a clearly different height (+-0.3 m or more, z in
+        anchor_positions); then tag_z can become a third unknown of _fit.
         """
         pos = self._trilaterate(distances)
         if pos is None:
             return None
-        h2 = sum(d * d - (pos[0] - xi) ** 2 - (pos[1] - yi) ** 2
-                 for (xi, yi), d in zip(self.positions, distances)) / len(distances)
-        # noise can make h2 negative; it is averaged as is (clipping each round
-        # would bias the average upwards) and only clipped where it is used.
-        # A round with an impossible height (bad distance) would spoil the
-        # average for many rounds, so it does not count.
-        if abs(h2) <= self.HEIGHT_MAX ** 2:
-            self._height_rounds += 1
-            if self._height_rounds == 1:
-                self._h2 = h2
-            else:                      # running average, slowly follows changes
-                alpha = max(1.0 / self._height_rounds, self.HEIGHT_ALPHA)
-                self._h2 += alpha * (h2 - self._h2)
-        if self._height_rounds and self._height_rounds % 50 == 0:
-            self.get_logger().info('estimated height of the tag above the anchors: %.2f m'
-                                   % math.sqrt(max(self._h2, 0.0)))
-        if self._height_rounds < self.HEIGHT_MIN_ROUNDS:
-            return pos             # height not known well enough yet
-        return self._fit_with_height(pos, distances, max(self._h2, 0.0))
+        return self._fit(pos, distances)
 
-    def _fit_with_height(self, start, distances, h2):
+    def _fit(self, start, distances):
         """
-        Gauss-Newton: (x, y) that best fits all distances with the height
-        difference h^2 fixed, starting at start -> (x, y)
+        Gauss-Newton: (x, y) that best fits all distances with the tag at
+        height tag_z, starting at start -> (x, y), or None if afterwards one
+        distance is more than MAX_RESIDUAL off (NLOS: the signal went through
+        a body or was reflected, it is too long; the whole round is dropped,
+        the fit would only spread the error over x, y).
         """
         x, y = start
         for _ in range(self.FIT_ITERATIONS):
             a11 = a12 = a22 = b1 = b2 = 0.0
-            for (xi, yi), d in zip(self.positions, distances):
-                rho = math.sqrt((x - xi) ** 2 + (y - yi) ** 2 + h2)
+            for (xi, yi, zi), d in zip(self.positions, distances):
+                rho = math.sqrt((x - xi) ** 2 + (y - yi) ** 2 + (self.tag_z - zi) ** 2)
                 if rho < 1e-6:
                     return start
                 jx, jy = (x - xi) / rho, (y - yi) / rho  # derivative of rho
@@ -270,15 +333,21 @@ class UwbNode(Node):
             x, y = x + dx, y + dy
             if dx * dx + dy * dy < 1e-8:                 # converged (step < 0.1 mm)
                 break
+        residual = max(abs(d - math.sqrt((x - xi) ** 2 + (y - yi) ** 2 + (self.tag_z - zi) ** 2))
+                       for (xi, yi, zi), d in zip(self.positions, distances))
+        if residual > self.MAX_RESIDUAL:
+            self._residual_drops += 1
+            return None
         return x, y
 
     def _trilaterate(self, distances):
-        """distances: [d, ...] in m -> (x, y) or None, independent of the height of the tag"""
-        (x0, y0), d0 = self.positions[0], distances[0]
+        """distances: [d, ...] in m -> (x, y) or None, tag at height tag_z"""
+        (x0, y0, z0), d0 = self.positions[0], distances[0]
         a11 = a12 = a22 = b1 = b2 = 0.0
-        for (xi, yi), di in zip(self.positions[1:], distances[1:]):
+        for (xi, yi, zi), di in zip(self.positions[1:], distances[1:]):
             ax, ay = 2 * (xi - x0), 2 * (yi - y0)
-            b = d0**2 - di**2 + xi**2 - x0**2 + yi**2 - y0**2
+            b = (d0**2 - di**2 + xi**2 - x0**2 + yi**2 - y0**2
+                 + (self.tag_z - zi) ** 2 - (self.tag_z - z0) ** 2)   # 0 with all anchors at one height
             a11 += ax * ax; a12 += ax * ay; a22 += ay * ay
             b1 += ax * b;   b2 += ay * b
         det = a11 * a22 - a12 * a12
@@ -286,40 +355,54 @@ class UwbNode(Node):
             return None
         return ((a22 * b1 - a12 * b2) / det,
                 (a11 * b2 - a12 * b1) / det)
-    
+
     def kalman(self, point, t):
         """
         Kalman filter over the positions in the fixed frame, runs on with
         every new point (a goal can go out after every round).
-        Model: the tag stays where it is, but may move a little; the longer
-        since the last point, the more (process noise KALMAN_Q per second).
-        Each point is a measurement with noise KALMAN_R. x and y are filtered
-        separately; with the same R and Q they share one variance.
+        Model: the tag moves on with its speed (constant velocity), the
+        speed may change a little (process noise KALMAN_Q). Each point is a
+        measurement of the position with noise KALMAN_R. x and y are
+        filtered separately; with the same R and Q they share one covariance.
+        Following a walking person it does not lag behind like a filter
+        without speed, and still smooths as much when the person stands.
 
-        A point too far from the filtered position (GATE_DIST + GATE_SPEED * time
-        since the last point) is an outlier and dropped; after GATE_MAX_DROPS in
-        a row the filter starts over at the new point (it was the filter that
-        was wrong, e.g. after a bad start).
+        A point too far from the predicted position (GATE_DIST + GATE_SPEED *
+        time since the last point) is an outlier and dropped; after
+        GATE_MAX_DROPS in a row, or KALMAN_MAX_GAP s without an accepted
+        point, the filter starts over at the new point.
 
         point: (x, y) just measured, t: its time in s -> filtered (x, y)
         """
+        dt = max(t - self._kf_time, 0.0)
+        if self._kf_pos is not None and dt > self.KALMAN_MAX_GAP:
+            self._kf_pos = None                   # too old: start over
         if self._kf_pos is not None:
-            jump = math.hypot(point[0] - self._kf_pos[0], point[1] - self._kf_pos[1])
-            if jump > self.GATE_DIST + self.GATE_SPEED * max(t - self._kf_time, 0.0):
+            pred = (self._kf_pos[0] + self._kf_vel[0] * dt, self._kf_pos[1] + self._kf_vel[1] * dt)
+            jump = math.hypot(point[0] - pred[0], point[1] - pred[1])
+            if jump > self.GATE_DIST + self.GATE_SPEED * dt:
                 self._kf_drops += 1
                 if self._kf_drops < self.GATE_MAX_DROPS:
                     return self._kf_pos   # outlier: keep the estimate, time of the last good point
                 self._kf_pos = None       # too many in a row: start over
         self._kf_drops = 0
-        if self._kf_pos is None:          # start at the first measurement ...
-            self._kf_pos, self._kf_var = point, self.KALMAN_R   # ... as uncertain as any
+        if self._kf_pos is None:          # start at the first measurement, speed unknown
+            self._kf_pos, self._kf_vel = point, (0.0, 0.0)
+            self._kf_cov = (self.KALMAN_R, 0.0, self.KALMAN_V0)
         else:
-            dt = max(t - self._kf_time, 0.0)
-            self._kf_var += self.KALMAN_Q * dt                  # predict: the tag may have moved
-            gain = self._kf_var / (self._kf_var + self.KALMAN_R)
-            self._kf_pos = (self._kf_pos[0] + gain * (point[0] - self._kf_pos[0]),   # update: move
-                            self._kf_pos[1] + gain * (point[1] - self._kf_pos[1]))   # towards it
-            self._kf_var *= 1 - gain
+            # predict: position moves with the speed, uncertainty grows
+            p00, p01, p11 = self._kf_cov
+            q = self.KALMAN_Q
+            p00 += 2 * dt * p01 + dt * dt * p11 + q * dt ** 3 / 3
+            p01 += dt * p11 + q * dt * dt / 2
+            p11 += q * dt
+            # update with the measured position
+            k0 = p00 / (p00 + self.KALMAN_R)      # gain of the position
+            k1 = p01 / (p00 + self.KALMAN_R)      # gain of the speed
+            inno = (point[0] - pred[0], point[1] - pred[1])
+            self._kf_pos = (pred[0] + k0 * inno[0], pred[1] + k0 * inno[1])
+            self._kf_vel = (self._kf_vel[0] + k1 * inno[0], self._kf_vel[1] + k1 * inno[1])
+            self._kf_cov = ((1 - k0) * p00, (1 - k0) * p01, p11 - k1 * p01)
         self._kf_time = t
         return self._kf_pos
 
