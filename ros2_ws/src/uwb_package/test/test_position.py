@@ -196,7 +196,7 @@ class TestRounds(unittest.TestCase):
         node._publish_period = 0.0
         seen = []
         node.get_coordinates = lambda d: seen.append(list(d))     # record what is computed
-        node.uwb_publisher = types.SimpleNamespace(to_goal_frame=lambda pos: None)
+        node.uwb_publisher = types.SimpleNamespace(to_filter_frame=lambda pos: None)
         node.get_logger = lambda: types.SimpleNamespace(
             info=lambda *a, **k: None, debug=lambda *a, **k: None, warning=lambda *a, **k: None)
         stubs = {   # driver modules need the Pi (fcntl, spidev); only these names are used
@@ -423,7 +423,8 @@ class TestGoalOffset(unittest.TestCase):
                 now=lambda: types.SimpleNamespace(to_msg=lambda: None)),
             get_logger=lambda: types.SimpleNamespace(debug=lambda *a: None))
         pub._goal_pub = types.SimpleNamespace(publish=pub.sent.append)
-        pub._goal_frame = 'map'
+        pub._goal_frame = pub._filter_frame = 'map'            # same frame: no TF needed
+        pub._state = 'navigate'
         pub._goal_min_move, pub._goal_stop_distance = 0.3, goal_stop_distance
         pub._goal_offset, pub._goal_last = goal_offset, None
         pub._nav_client = None                               # no navigation
@@ -460,6 +461,262 @@ class TestGoalOffset(unittest.TestCase):
         pub = self.make_publisher()
         self.assertFalse(pub.publish_goal((1.5, 0.0), (0.0, 0.0)))
         self.assertEqual(pub.sent, [])
+
+
+class FakeFuture:
+    def __init__(self, value=None):
+        self.value, self.callbacks = value, []
+
+    def add_done_callback(self, cb):
+        self.callbacks.append(cb)
+
+    def result(self):
+        return self.value
+
+    def resolve(self, value):
+        self.value = value
+        for cb in self.callbacks:
+            cb(self)
+
+
+class FakeHandle:
+    def __init__(self):
+        self.accepted, self.canceled = True, False
+        self.result_future = FakeFuture()
+
+    def get_result_async(self):
+        return self.result_future
+
+    def cancel_goal_async(self):
+        self.canceled = True
+        return FakeFuture()
+
+    def finish(self, status=5, error_code=0):
+        """the server ends the goal (5 = canceled, 6 = aborted)"""
+        self.result_future.resolve(types.SimpleNamespace(
+            status=status, result=types.SimpleNamespace(error_code=error_code, error_msg='')))
+
+
+class FakeClient:
+    """ActionClient stand-in: every goal is accepted at once."""
+    def __init__(self):
+        self.handles = []
+
+    def server_is_ready(self):
+        return True
+
+    def send_goal_async(self, goal):
+        handle = FakeHandle()
+        self.handles.append(handle)
+        future = FakeFuture()
+        future.add_done_callback = lambda cb: cb(types.SimpleNamespace(result=lambda: handle))
+        return future
+
+
+def grid(cells, frame='map', res=0.1, origin=(-5.0, -5.0), size=100):
+    """OccupancyGrid stand-in, size x size cells; cells: {(x, y) in m: value}"""
+    data = [0] * (size * size)
+    for (x, y), v in cells.items():
+        data[int((y - origin[1]) / res) * size + int((x - origin[0]) / res)] = v
+    return types.SimpleNamespace(
+        header=types.SimpleNamespace(frame_id=frame),
+        info=types.SimpleNamespace(resolution=res, width=size, height=size,
+                                   origin=types.SimpleNamespace(position=types.SimpleNamespace(x=origin[0], y=origin[1]))),
+        data=data)
+
+
+class TestFollowing(unittest.TestCase):
+    """follow_mode hybrid: Following Server while the way is free, planner when blocked."""
+
+    def setUp(self):
+        from uwb_package import uwb_publisher
+        self._module = uwb_publisher
+        self._saved = uwb_publisher.PoseStamped, uwb_publisher.time.monotonic
+        uwb_publisher.PoseStamped = lambda: types.SimpleNamespace(
+            header=types.SimpleNamespace(frame_id='', stamp=None),
+            pose=types.SimpleNamespace(position=types.SimpleNamespace(x=0.0, y=0.0, z=0.0),
+                                       orientation=types.SimpleNamespace(x=0.0, y=0.0, z=0.0, w=1.0)))
+        self.now = 100.0
+        uwb_publisher.time.monotonic = lambda: self.now
+
+    def tearDown(self):
+        self._module.PoseStamped, self._module.time.monotonic = self._saved
+
+    def make(self, mode='hybrid'):
+        import threading as th
+        UwbPublisher = self._module.UwbPublisher
+        pub = UwbPublisher.__new__(UwbPublisher)             # no ROS
+        self.logs = []
+        log = lambda *a, **k: self.logs.append(a[0] if a else '')
+        pub._node = types.SimpleNamespace(
+            get_clock=lambda: types.SimpleNamespace(now=lambda: types.SimpleNamespace(
+                to_msg=lambda: types.SimpleNamespace(sec=int(self.now), nanosec=0))),
+            get_logger=lambda: types.SimpleNamespace(debug=log, info=log, warning=log, error=log))
+        pub.tag_poses, pub.goals = [], []
+        pub._tag_pose_pub = types.SimpleNamespace(publish=pub.tag_poses.append)
+        pub._goal_pub = types.SimpleNamespace(publish=pub.goals.append)
+        pub._goal_frame = pub._filter_frame = 'map'
+        pub._tag_pose_topic = '/uwb/tag_pose'
+        pub._goal_min_move, pub._goal_stop_distance, pub._goal_offset, pub._goal_last = 0.3, 1.85, 1.0, None
+        pub._nav_lock = th.Lock()
+        pub._nav_client, pub._fol_client = FakeClient(), FakeClient()
+        pub._NavigateToPose = types.SimpleNamespace(Goal=lambda: types.SimpleNamespace(pose=None, behavior_tree=''))
+        pub._FollowObject = types.SimpleNamespace(Goal=lambda: types.SimpleNamespace(pose_topic='', tracked_frame=''))
+        pub._nav_bt = 'follow_tag.xml'
+        pub._nav_goal = pub._fol_goal = None
+        pub._nav_pending = pub._fol_pending = pub._nav_closed = False
+        pub._nav_ended = pub._fol_ended = -math.inf
+        pub._fol_error = 0
+        pub._mode = mode
+        pub._state = 'navigate' if mode == 'navigate' else 'follow'
+        pub._nav_enabled = mode == 'navigate'
+        pub._tag_clearance, pub._free_time, pub._stuck_time, pub._follow_distance = 0.8, 1.5, 3.0, 1.7
+        pub._free_since, pub._track, pub._costmap = None, collections.deque(), grid({})
+        return pub
+
+    def step(self, pub, tag=(4.0, 0.0), vehicle=(0.0, 0.0), dt=0.1):
+        self.now += dt
+        pub.update(tag, vehicle)
+
+    # --- way check ---------------------------------------------------------
+
+    def test_free_line(self):
+        pub = self.make()
+        self.assertFalse(pub.path_blocked((4.0, 0.0), (0.0, 0.0)))
+
+    def test_obstacle_on_the_line_blocks(self):
+        pub = self.make()
+        pub._costmap = grid({(2.0, 0.0): 100})
+        self.assertTrue(pub.path_blocked((4.0, 0.0), (0.0, 0.0)))
+
+    def test_inflation_below_inscribed_does_not_block(self):
+        pub = self.make()
+        pub._costmap = grid({(2.0, 0.0): 60})
+        self.assertFalse(pub.path_blocked((4.0, 0.0), (0.0, 0.0)))
+
+    def test_person_at_the_tag_does_not_block(self):
+        # the legs of the person (0.3 m before the tag) are inside tag_clearance
+        pub = self.make()
+        pub._costmap = grid({(3.75, 0.0): 100, (3.95, 0.05): 100})
+        self.assertFalse(pub.path_blocked((4.0, 0.0), (0.0, 0.0)))
+
+    def test_obstacle_beside_the_line_does_not_block(self):
+        pub = self.make()
+        pub._costmap = grid({(2.0, 1.0): 100})
+        self.assertFalse(pub.path_blocked((4.0, 0.0), (0.0, 0.0)))
+
+    def test_no_costmap_is_unknown(self):
+        pub = self.make()
+        pub._costmap = None
+        self.assertIsNone(pub.path_blocked((4.0, 0.0), (0.0, 0.0)))
+
+    # --- switching ---------------------------------------------------------
+
+    def test_follows_while_free(self):
+        pub = self.make()
+        for _ in range(20):
+            self.step(pub)
+        self.assertEqual(len(pub._fol_client.handles), 1)       # started once
+        self.assertEqual(pub._fol_client.handles[0].canceled, False)
+        self.assertEqual(pub._nav_client.handles, [])           # no NavigateToPose
+        self.assertEqual(len(pub.tag_poses), 20)                # tag every round
+        self.assertEqual(pub.goals, [])
+
+    def test_blocked_switches_to_the_planner_and_back(self):
+        pub = self.make()
+        self.step(pub)
+        follow = pub._fol_client.handles[0]
+        pub._costmap = grid({(2.0, 0.0): 100})                  # shelf in between
+        self.step(pub)
+        self.assertEqual(pub._state, 'navigate')
+        self.assertTrue(follow.canceled)
+        self.assertEqual(pub._nav_client.handles, [])           # not before following has ended
+        follow.finish(status=5)                                 # server confirms the cancel
+        self.step(pub)
+        self.assertEqual(len(pub._nav_client.handles), 1)       # NavigateToPose at once
+        nav = pub._nav_client.handles[0]
+        pub._costmap = grid({})                                 # way free again
+        for _ in range(10):                                     # 1.0 s: not yet
+            self.step(pub)
+        self.assertEqual(pub._state, 'navigate')
+        for _ in range(7):                                      # 1.7 s > free_time 1.5 s
+            self.step(pub)
+        self.assertEqual(pub._state, 'follow')
+        self.assertTrue(nav.canceled)
+        self.assertEqual(len(pub._fol_client.handles), 1)       # waits for the navigation to end
+        nav.finish(status=5)
+        self.now += pub.NAV_RETRY
+        self.step(pub)
+        self.assertEqual(len(pub._fol_client.handles), 2)       # following again
+
+    def test_short_gap_in_the_obstacle_does_not_switch_back(self):
+        pub = self.make()
+        pub._state, pub._nav_enabled = 'navigate', True
+        blocked, free = grid({(2.0, 0.0): 100}), grid({})
+        for k in range(40):                                     # free 1 of 4 rounds
+            pub._costmap = free if k % 4 == 0 else blocked
+            self.step(pub)
+        self.assertEqual(pub._state, 'navigate')
+
+    def test_failed_to_control_switches_to_the_planner(self):
+        pub = self.make()
+        self.step(pub)
+        pub._fol_client.handles[0].finish(status=6, error_code=903)
+        self.step(pub)
+        self.assertEqual(pub._state, 'navigate')
+
+    def test_lost_tag_restarts_following(self):
+        pub = self.make()
+        self.step(pub)
+        pub._fol_client.handles[0].finish(status=6, error_code=902)   # FAILED_TO_DETECT_OBJECT
+        self.step(pub)
+        self.assertEqual(pub._state, 'follow')
+        self.now += pub.NAV_RETRY
+        self.step(pub)
+        self.assertEqual(len(pub._fol_client.handles), 2)
+
+    def test_stuck_switches_to_the_planner(self):
+        # obstacle beside the line, collision monitor holds the rover: tag far, no movement
+        pub = self.make()
+        for _ in range(25):                                     # 2.5 s
+            self.step(pub, tag=(4.0, 0.0), vehicle=(0.0, 0.0))
+        self.assertEqual(pub._state, 'follow')
+        for _ in range(5):                                      # 3.0 s
+            self.step(pub, tag=(4.0, 0.0), vehicle=(0.0, 0.0))
+        self.assertEqual(pub._state, 'navigate')
+
+    def test_standing_close_is_not_stuck(self):
+        pub = self.make()
+        for _ in range(60):
+            self.step(pub, tag=(1.8, 0.0), vehicle=(0.0, 0.0))  # person at desired_distance
+        self.assertEqual(pub._state, 'follow')
+
+    def test_navigate_mode_never_follows(self):
+        pub = self.make('navigate')
+        for _ in range(10):
+            self.step(pub)
+        self.assertEqual(pub._fol_client.handles, [])
+
+    def test_no_navigate_goals_while_following(self):
+        pub = self.make()
+        self.step(pub)
+        self.assertFalse(pub.publish_goal((4.0, 0.0), (0.0, 0.0)))
+        self.assertEqual(pub.goals, [])
+
+    def test_shutdown_cancels_following(self):
+        pub = self.make()
+        self.step(pub)
+        saved = self._module.rclpy.spin_until_future_complete \
+            if hasattr(self._module.rclpy, 'spin_until_future_complete') else None
+        self._module.rclpy.spin_until_future_complete = lambda *a, **k: None
+        try:
+            pub.cancel_navigation()
+        finally:
+            if saved is None:
+                del self._module.rclpy.spin_until_future_complete
+            else:
+                self._module.rclpy.spin_until_future_complete = saved
+        self.assertTrue(pub._fol_client.handles[0].canceled)
 
 
 if __name__ == '__main__':

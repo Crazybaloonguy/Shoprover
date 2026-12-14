@@ -12,6 +12,7 @@ setup(
         ('share/' + package_name, ['package.xml']),
         ('share/' + package_name + '/launch', ['launch/uwb.launch.py']),
         ('share/' + package_name + '/behavior_trees', ['behavior_trees/follow_tag.xml']),
+        ('share/' + package_name + '/config', ['config/following.yaml']),
     ],
     install_requires=['setuptools'],
     zip_safe=True,

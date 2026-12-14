@@ -1,0 +1,44 @@
+# Nav2 Following Server (opennav_following) for the UWB tag, started by
+# uwb.launch.py when follow_mode is following or hybrid. The uwb_node sends
+# the FollowObject goal with pose_topic = /uwb/tag_pose (filtered tag in odom,
+# every round). Parameters: docs.nav2.org/jazzy -> Configuring Following Server.
+following_server:
+  ros__parameters:
+    enable_stamped_cmd_vel: true      # like the rest of Nav2 in config/nav2_a.yaml
+    controller_frequency: 20.0        # Pi: 50 (default) is more than needed at walking pace
+    detection_timeout: 2.0            # s without /uwb/tag_pose -> retry, after max_retries abort
+    rotate_to_object_timeout: 10.0
+    static_object_timeout: -1.0       # -1: keep following a person standing still
+    linear_tolerance: 0.15
+    angular_tolerance: 0.15
+    max_retries: 3
+    base_frame: "base_link"
+    fixed_frame: "odom"               # recommended: smooth odometry frame, not map
+    filter_coef: 0.1                  # own smoothing of the pose (uwb_node filters already)
+    # Distance (m) from base_link (middle of the rover) to the tag. Front is
+    # 0.85 m ahead of the middle: 1.7 = person ~0.85 m before the front.
+    # Keep follow_distance in uwb.launch.py the same.
+    desired_distance: 1.7
+    skip_orientation: true            # drive towards the tag, ignore its orientation
+    search_by_rotating: false
+    odom_topic: "/hoverboard_base_controller/odom"
+    transform_tolerance: 0.1
+    # control law (from the docking controller)
+    controller:
+      k_phi: 3.0
+      k_delta: 2.0
+      beta: 0.4
+      lambda: 2.0
+      v_linear_min: 0.1
+      v_linear_max: 0.5               # = max_velocity of the velocity_smoother
+      v_angular_max: 0.8              # = max_velocity (rotation) of the velocity_smoother
+      slowdown_radius: 0.5
+      # stop before obstacles on the way (local costmap); the uwb_node then
+      # switches to the planner (hybrid). The collision_monitor brakes anyway.
+      use_collision_detection: true
+      costmap_topic: "local_costmap/costmap_raw"
+      footprint_topic: "local_costmap/published_footprint"
+      transform_tolerance: 0.1
+      projection_time: 1.0
+      simulation_step: 0.1
+      dock_collision_threshold: 0.3

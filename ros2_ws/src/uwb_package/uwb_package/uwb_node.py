@@ -10,7 +10,7 @@ driver/ranging.py); each anchor computes its distance to the tag. Once
 every anchor has a new distance, the position of the tag (x/y relative to
 the vehicle) is computed by trilateration (least squares over all
 distances, see get_coordinates) and transformed into the
-fixed frame goal_frame with the current pose of the vehicle (TF). Before
+fixed frame filter_frame with the current pose of the vehicle (TF). Before
 that, a Hampel filter per anchor replaces single outliers of the distances
 (see hampel). In the fixed frame the position goes through a Kalman filter
 with a velocity model after every round; every publish_period the
@@ -29,8 +29,24 @@ Parameters:
   anchor_offsets    m added to each anchor's measured distance (calibration:
                     true - measured, mean over a few hundred rounds), same
                     order as anchor_addresses (default all 0.0)
-  goal_frame        fixed frame the goal for Nav2 is published in (default map,
-                    the global frame of Nav2 with AMCL)
+  goal_frame        fixed frame the goal for NavigateToPose is published in
+                    (default map, the global frame of Nav2 with AMCL)
+  filter_frame      fixed frame the Kalman filter runs in and the tag is
+                    published in for the Following Server (default odom:
+                    smooth, map jumps when AMCL corrects)
+  follow_mode       navigate (NavigateToPose only, default), following
+                    (Nav2 Following Server only) or hybrid (Following Server,
+                    planner when the way is blocked), see uwb_publisher.py
+  tag_pose_topic    topic of the filtered tag for the Following Server
+                    (default uwb/tag_pose), every round
+  costmap_topic     costmap for the check if the way to the tag is free
+                    (hybrid; default /global_costmap/costmap)
+  tag_clearance     m before the tag that do not count as blocked: the person
+                    itself (default 0.8)
+  free_time         s the way must be free before following again (default 1.5)
+  stuck_time        s without moving while the tag is far -> planner (default 3.0)
+  follow_distance   m, desired_distance of the Following Server
+                    (config/following.yaml, default 1.7)
   goal_topic        topic of the goal for Nav2 (default goal_update, the topic
                     the GoalUpdater in the behavior tree listens on)
   publish_period    min. s between two goals on goal_topic (default 1.0, Nav2
@@ -98,6 +114,14 @@ class UwbNode(Node):
         self.declare_parameter('goal_offset', 1.0)
         self.declare_parameter('start_navigation', True)
         self.declare_parameter('navigation_bt', '')
+        self.declare_parameter('filter_frame', 'odom')
+        self.declare_parameter('follow_mode', 'navigate')
+        self.declare_parameter('tag_pose_topic', 'uwb/tag_pose')
+        self.declare_parameter('costmap_topic', '/global_costmap/costmap')
+        self.declare_parameter('tag_clearance', 0.8)
+        self.declare_parameter('free_time', 1.5)
+        self.declare_parameter('stuck_time', 3.0)
+        self.declare_parameter('follow_distance', 1.7)
         self._publish_period = float(self.get_parameter('publish_period').value)
 
         self.uwb_publisher = UwbPublisher(self,
@@ -107,12 +131,20 @@ class UwbNode(Node):
                                           navigation_bt=self.get_parameter('navigation_bt').value,
                                           goal_min_move=float(self.get_parameter('goal_min_move').value),
                                           goal_stop_distance=float(self.get_parameter('goal_stop_distance').value),
-                                          goal_offset=float(self.get_parameter('goal_offset').value))
+                                          goal_offset=float(self.get_parameter('goal_offset').value),
+                                          follow_mode=self.get_parameter('follow_mode').value,
+                                          filter_frame=self.get_parameter('filter_frame').value,
+                                          tag_pose_topic=self.get_parameter('tag_pose_topic').value,
+                                          costmap_topic=self.get_parameter('costmap_topic').value,
+                                          tag_clearance=float(self.get_parameter('tag_clearance').value),
+                                          free_time=float(self.get_parameter('free_time').value),
+                                          stuck_time=float(self.get_parameter('stuck_time').value),
+                                          follow_distance=float(self.get_parameter('follow_distance').value))
         self.tag_z = 0.0            # assumed height of the tag, m (set in _run, see get_coordinates)
         self._residual_drops = 0    # rounds dropped by the residual check since the last stats line
         self._history = []          # last HAMPEL_WINDOW distances of each anchor (see hampel)
         self._hampel_fixes = 0      # distances replaced by the Hampel filter since the last stats line
-        self._kf_pos = None         # Kalman filter: estimated (x, y) in goal_frame, None = no point yet
+        self._kf_pos = None         # Kalman filter: estimated (x, y) in filter_frame, None = no point yet
         self._kf_vel = (0.0, 0.0)   # estimated speed (vx, vy), m/s
         self._kf_cov = (0.0, 0.0, 0.0)  # covariance (pos-pos, pos-vel, vel-vel), the same for x and y
         self._kf_time = 0.0         # time of the last accepted point, s (time.monotonic)
@@ -228,12 +260,15 @@ class UwbNode(Node):
                 if complete:
                     pos = self.get_coordinates(round_distances)
                     # into the fixed frame now, with the pose of the vehicle at this moment
-                    fixed = self.uwb_publisher.to_goal_frame(pos) if pos is not None else None
+                    fixed = self.uwb_publisher.to_filter_frame(pos) if pos is not None else None
                     if fixed is not None:
                         tag, vehicle = fixed
                         rounds += 1
                         goal = self.kalman(tag, now)                 # filter every round ...
-                        if now - t_publish >= self._publish_period:  # ... send every publish_period
+                        # ... Following Server + switching every round (uwb/tag_pose) ...
+                        self.uwb_publisher.update(goal, vehicle)
+                        # ... goal for NavigateToPose every publish_period
+                        if now - t_publish >= self._publish_period:
                             self.uwb_publisher.publish_goal(goal, vehicle)
                             t_publish = now
             else:

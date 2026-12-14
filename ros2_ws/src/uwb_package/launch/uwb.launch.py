@@ -2,15 +2,57 @@
 Starts the UWB node: initialises the DW3000 and registers the anchors at
 the tag. Start the tag first.
 
-    ros2 launch uwb_package uwb.launch.py
+    ros2 launch uwb_package uwb.launch.py                      # NavigateToPose only
+    ros2 launch uwb_package uwb.launch.py follow_mode:=hybrid  # Following Server + planner
+    ros2 launch uwb_package uwb.launch.py follow_mode:=following
+
+follow_mode following / hybrid also starts Nav2's Following Server
+(opennav_following, config/following.yaml) with its own lifecycle manager;
+Nav2 itself (start.sh) must run. Its cmd_vel goes into the same chain as the
+controller's: cmd_vel_nav -> velocity_smoother -> collision_monitor -> cmd_vel.
 """
 
+import os
+
+from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
+from launch.actions import DeclareLaunchArgument
+from launch.conditions import IfCondition
+from launch.substitutions import LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node
 
 
 def generate_launch_description():
+    follow_mode = LaunchConfiguration('follow_mode')
+    with_following = IfCondition(PythonExpression(["'", follow_mode, "' != 'navigate'"]))
+    following_params = os.path.join(get_package_share_directory('uwb_package'), 'config', 'following.yaml')
     return LaunchDescription([
+        DeclareLaunchArgument(
+            'follow_mode', default_value='navigate',
+            description='navigate (NavigateToPose), following (Following Server) or hybrid (both)'),
+        DeclareLaunchArgument(
+            'following_executable', default_value='opennav_following',
+            description='executable of the Following Server (ros2 pkg executables opennav_following)'),
+        DeclareLaunchArgument(
+            'following_cmd_vel', default_value='cmd_vel_nav',
+            description='topic the Following Server drives on: input of the velocity_smoother'),
+        Node(
+            condition=with_following,
+            package='opennav_following',
+            executable=LaunchConfiguration('following_executable'),
+            name='following_server',
+            output='screen',
+            parameters=[following_params],
+            remappings=[('cmd_vel', LaunchConfiguration('following_cmd_vel'))],
+        ),
+        Node(
+            condition=with_following,
+            package='nav2_lifecycle_manager',
+            executable='lifecycle_manager',
+            name='lifecycle_manager_following',
+            output='screen',
+            parameters=[{'autostart': True, 'node_names': ['following_server']}],
+        ),
         Node(
             name='uwb_node',
             package='uwb_package',
@@ -55,6 +97,21 @@ def generate_launch_description():
                 # follow_tag.xml (0.6) = 1.6 m from the person to the middle of
                 # the rover at the end of the path.
                 'goal_offset': 1.0,
+                # navigate: NavigateToPose only; following: Following Server
+                # only; hybrid: Following Server, planner when the way to
+                # the tag is blocked. Set with follow_mode:=... (see above).
+                'follow_mode': follow_mode,
+                # Kalman filter + /uwb/tag_pose in odom (smooth); goals for
+                # NavigateToPose are transformed into goal_frame (map).
+                'filter_frame': 'odom',
+                'tag_pose_topic': 'uwb/tag_pose',
+                # hybrid: way to the tag blocked = the line crosses an obstacle
+                # of this costmap; the last tag_clearance m are the person.
+                'costmap_topic': '/global_costmap/costmap',
+                'tag_clearance': 0.8,
+                'free_time': 1.5,        # s free before following again
+                'stuck_time': 3.0,       # s not moving while the tag is far -> planner
+                'follow_distance': 1.7,  # = desired_distance in config/following.yaml
             }],
         ),
     ])

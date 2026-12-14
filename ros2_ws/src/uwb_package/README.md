@@ -140,7 +140,8 @@ ros2 topic echo /goal_update
 |---|---|---|
 | `uwb/status` | `std_msgs/String` | Zustand, z. B. `anchor 0x0001: registered at tag 0x0100`, `ready: …`, `error: …` |
 | `uwb/anchors` | `std_msgs/UInt16MultiArray` | Adressen der beim Tag registrierten Anchors |
-| `goal_update` | `geometry_msgs/PoseStamped` | Position des Tags im festen Frame `goal_frame` (Standard `map`): jede gemessene Position wird sofort per TF mit der aktuellen Pose des Fahrzeugs umgerechnet, dann in diesem Frame mit einem durchlaufenden Kalman-Filter geglättet; gesendet wird höchstens alle `publish_period` (1 s) und nur, wenn sich der Tag seit dem letzten Ziel um mindestens `goal_min_move` (0,3 m) bewegt hat; steht die Person still, kommt kein neues Ziel. Das Ziel liegt `goal_offset` (1,0 m) vor dem Tag auf der Linie Fahrzeug → Tag, nicht auf dem Tag selbst (siehe Nav2 unten). Orientierung zeigt vom Fahrzeug zum Tag. Ziel für Nav2 (siehe unten). Fehlt die Transformation, wird der Punkt verworfen und eine Warnung ausgegeben |
+| `uwb/tag_pose` | `geometry_msgs/PoseStamped` | gefilterte Position des Tags in `filter_frame` (`odom`), jede Runde (10–20 Hz), für den Following Server (siehe unten) |
+| `goal_update` | `geometry_msgs/PoseStamped` | Position des Tags im festen Frame `goal_frame` (Standard `map`): jede gemessene Position wird sofort per TF mit der aktuellen Pose des Fahrzeugs nach `filter_frame` (`odom`) umgerechnet, dort mit einem durchlaufenden Kalman-Filter geglättet und für das Ziel nach `goal_frame` umgerechnet; gesendet wird höchstens alle `publish_period` (1 s) und nur, wenn sich der Tag seit dem letzten Ziel um mindestens `goal_min_move` (0,3 m) bewegt hat; steht die Person still, kommt kein neues Ziel. Das Ziel liegt `goal_offset` (1,0 m) vor dem Tag auf der Linie Fahrzeug → Tag, nicht auf dem Tag selbst (siehe Nav2 unten). Orientierung zeigt vom Fahrzeug zum Tag. Ziel für Nav2 (siehe unten). Fehlt die Transformation, wird der Punkt verworfen und eine Warnung ausgegeben |
 
 `uwb/status` und `uwb/anchors` behalten den letzten Wert (transient local), auch später gestartete Nodes bekommen ihn.
 
@@ -272,6 +273,50 @@ Prüfen: `ros2 topic info /goal_update -v` muss einen Subscriber (`bt_navigator`
 |---|---|---|
 | `start_navigation` | `true` | Navigation selbst starten; `false`: nur auf `goal_update` senden |
 | `navigation_bt` | leer | anderer Behavior Tree statt `follow_tag.xml` (absoluter Pfad) |
+| `follow_mode` | `navigate` | `navigate`: nur `NavigateToPose`; `following`: nur Following Server; `hybrid`: Following Server, Planer bei Hindernis (siehe unten). Im Launch-File über `follow_mode:=…` |
+| `filter_frame` | `odom` | Frame des Kalman-Filters und von `uwb/tag_pose` (glatt; `map` springt bei AMCL-Korrekturen) |
+| `tag_pose_topic` | `uwb/tag_pose` | Topic für den Following Server |
+| `costmap_topic` | `/global_costmap/costmap` | Costmap für die Prüfung, ob der Weg zum Tag frei ist (`hybrid`) |
+| `tag_clearance` | `0.8` | m vor dem Tag, die nicht als Hindernis zählen (die Person selbst: Beine + Inflation) |
+| `free_time` | `1.5` | s, die der Weg frei sein muss, bevor wieder der Following Server fährt |
+| `stuck_time` | `3.0` | s ohne Bewegung (< 0,1 m), während der Tag weiter als `follow_distance` + 0,5 m weg ist → Planer |
+| `follow_distance` | `1.7` | m, = `desired_distance` in `config/following.yaml` |
+
+### Following Server (`follow_mode` `following` / `hybrid`)
+
+```bash
+ros2 launch uwb_package uwb.launch.py follow_mode:=hybrid
+```
+
+Startet zusätzlich Nav2s Following Server (`opennav_following`, Parameter in
+[`config/following.yaml`](config/following.yaml)) mit eigenem Lifecycle-Manager. Der Node schickt ihm ein
+`FollowObject`-Goal mit `pose_topic = /uwb/tag_pose`; der Server regelt direkt auf `desired_distance` (1,7 m ab
+Rover-Mitte) vor dem Tag, ohne Planer und ohne neu zu planen: kaum Verzögerung. Sein `cmd_vel` geht in dieselbe Kette
+wie das des Controllers (`cmd_vel_nav` → `velocity_smoother` → `collision_monitor` → `cmd_vel`), der Collision
+Monitor bremst also auch hier.
+
+`hybrid` schaltet um:
+
+| Zustand | fährt | Wechsel |
+|---|---|---|
+| folgen | Following Server | → Planer, wenn die Linie Rover → Tag in der Costmap ein Hindernis kreuzt (die letzten `tag_clearance` m zählen nicht), der Server aufgibt (`FAILED_TO_CONTROL`) oder der Rover festhängt (`stuck_time`) |
+| Planer | `NavigateToPose` + `follow_tag.xml` (wie `navigate`) | → folgen, wenn die Linie `free_time` lang frei ist |
+
+Es fährt immer nur einer von beiden: der andere wird erst abgebrochen, der neue startet, sobald der alte beendet ist.
+Verliert der Server den Tag (`FAILED_TO_DETECT_OBJECT`), startet der Node ihn nach 2 s neu.
+
+Vorher auf dem Pi prüfen:
+
+```bash
+ros2 interface show nav2_msgs/action/FollowObject   # Action vorhanden? Sonst Nav2 zu alt: apt upgrade
+ros2 pkg executables opennav_following              # Name des Programms; weicht er von opennav_following ab:
+                                                    #   ... follow_mode:=hybrid following_executable:=<name>
+ros2 topic info /cmd_vel_nav                        # Eingang des velocity_smoother; sonst following_cmd_vel:=<topic>
+```
+
+Note: Hält die Kollisionsprüfung des Servers (`controller.use_collision_detection`) wegen der Zielperson selbst an,
+schaltet `hybrid` immer wieder auf den Planer: dann in `config/following.yaml` auf `false` setzen (der Collision Monitor
+bremst trotzdem, die Wegprüfung des Nodes schaltet weiterhin um).
 
 Note: `goal_frame` muss der globale Frame von Nav2 sein (`map`, siehe `global_frame` in der Nav2-Konfiguration).
 

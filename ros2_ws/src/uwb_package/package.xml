@@ -16,6 +16,10 @@
   <exec_depend>nav2_msgs</exec_depend>
   <exec_depend>nav2_bt_navigator</exec_depend>
   <exec_depend>ament_index_python</exec_depend>
+  <exec_depend>nav_msgs</exec_depend>
+  <exec_depend>nav2_lifecycle_manager</exec_depend>
+  <!-- only for follow_mode following / hybrid -->
+  <exec_depend>opennav_following</exec_depend>
   <export>
     <build_type>ament_python</build_type>
   </export>
