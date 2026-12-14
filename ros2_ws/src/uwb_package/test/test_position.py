@@ -37,7 +37,7 @@ def _stub_ros():
         'rclpy.executors': {'ExternalShutdownException': Exception},
         'rclpy.node': {'Node': object},
         'rclpy.time': {'Time': object},
-        'rclpy.qos': {'DurabilityPolicy': object, 'QoSProfile': object},
+        'rclpy.qos': {'DurabilityPolicy': object, 'QoSProfile': object, 'ReliabilityPolicy': object},
         'geometry_msgs': {},
         'geometry_msgs.msg': {'PoseStamped': object},
         'std_msgs': {},
@@ -729,6 +729,63 @@ class TestFollowing(unittest.TestCase):
             else:
                 self._module.rclpy.spin_until_future_complete = saved
         self.assertTrue(pub._fol_client.handles[0].canceled)
+
+
+class TestOdometry(unittest.TestCase):
+    """to_filter_frame with the pose of the vehicle from the odometry topic."""
+
+    def make(self, odom, tf=False):
+        from uwb_package.uwb_publisher import UwbPublisher
+        pub = UwbPublisher.__new__(UwbPublisher)             # no ROS
+        pub._filter_frame = 'odom'
+        pub._odom = odom
+        warnings = []
+        pub._node = types.SimpleNamespace(get_logger=lambda: types.SimpleNamespace(
+            warning=lambda text, **k: warnings.append(text)))
+        pub._tf_buffer = None
+        rclpy_mod = sys.modules['rclpy']
+        if not hasattr(rclpy_mod, 'time'):                  # stand-in without ROS
+            rclpy_mod.time = sys.modules['rclpy.time']
+        if tf:      # TF: vehicle at (10, 0), not rotated
+            t = types.SimpleNamespace(transform=types.SimpleNamespace(
+                translation=types.SimpleNamespace(x=10.0, y=0.0),
+                rotation=types.SimpleNamespace(x=0.0, y=0.0, z=0.0, w=1.0)))
+            pub._tf_buffer = types.SimpleNamespace(lookup_transform=lambda *a: t)
+        return pub, warnings
+
+    def on_odom(self, pub, x, y, yaw, frame='odom', child='base_link'):
+        pose = types.SimpleNamespace(
+            position=types.SimpleNamespace(x=x, y=y),
+            orientation=types.SimpleNamespace(x=0.0, y=0.0, z=math.sin(yaw / 2), w=math.cos(yaw / 2)))
+        pub._on_odom(types.SimpleNamespace(header=types.SimpleNamespace(frame_id=frame),
+                                           child_frame_id=child,
+                                           pose=types.SimpleNamespace(pose=pose)))
+
+    def test_tag_from_odometry(self):
+        pub, _ = self.make(None)
+        self.on_odom(pub, 1.0, 2.0, math.pi / 2)              # rover at (1, 2), facing +y
+        tag, vehicle = pub.to_filter_frame((2.0, 0.5))        # 2 m ahead, 0.5 m left
+        self.assertAlmostEqual(tag[0], 0.5)
+        self.assertAlmostEqual(tag[1], 4.0)
+        self.assertEqual(vehicle, (1.0, 2.0))
+
+    def test_no_odometry_no_tf_drops(self):
+        pub, warnings = self.make(None)
+        self.assertIsNone(pub.to_filter_frame((2.0, 0.0)))
+        self.assertIn('none yet', warnings[0])
+
+    def test_old_odometry_dropped(self):
+        pub, warnings = self.make(None)
+        self.on_odom(pub, 1.0, 2.0, 0.0)
+        pub._odom = pub._odom[:3] + (pub._odom[3] - 1.0,) + pub._odom[4:]   # 1 s old
+        self.assertIsNone(pub.to_filter_frame((2.0, 0.0)))
+        self.assertIn('s old', warnings[0])
+
+    def test_other_frame_falls_back_to_tf(self):
+        pub, _ = self.make(None, tf=True)
+        self.on_odom(pub, 1.0, 2.0, 0.0, frame='map')         # not filter_frame
+        tag, vehicle = pub.to_filter_frame((2.0, 0.0))
+        self.assertEqual((tag, vehicle), ((12.0, 0.0), (10.0, 0.0)))
 
 
 if __name__ == '__main__':

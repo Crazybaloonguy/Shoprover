@@ -47,6 +47,9 @@ Parameters:
                     itself (default 0.8)
   free_time         s the way must be free before following again (default 1.5)
   stuck_time        s without moving while the tag is far -> planner (default 3.0)
+  odom_topic        nav_msgs/Odometry with the pose of the vehicle in odom
+                    (default /hoverboard_base_controller/odom; empty = TF
+                    only), see uwb_publisher.py
   follow_distance   m, desired_distance of the Following Server
                     (config/following.yaml, default 1.7)
   goal_topic        topic of the goal for Nav2 (default goal_update, the topic
@@ -128,6 +131,7 @@ class UwbNode(Node):
         self.declare_parameter('stuck_time', 3.0)
         self.declare_parameter('follow_distance', 1.7)
         self.declare_parameter('ranging_priority', 80)
+        self.declare_parameter('odom_topic', '/hoverboard_base_controller/odom')
         self._publish_period = float(self.get_parameter('publish_period').value)
 
         self.uwb_publisher = UwbPublisher(self,
@@ -145,7 +149,8 @@ class UwbNode(Node):
                                           tag_clearance=float(self.get_parameter('tag_clearance').value),
                                           free_time=float(self.get_parameter('free_time').value),
                                           stuck_time=float(self.get_parameter('stuck_time').value),
-                                          follow_distance=float(self.get_parameter('follow_distance').value))
+                                          follow_distance=float(self.get_parameter('follow_distance').value),
+                                          odom_topic=self.get_parameter('odom_topic').value)
         self.tag_z = 0.0            # assumed height of the tag, m (set in _run, see get_coordinates)
         self._residual_drops = 0    # rounds dropped by the residual check since the last stats line
         self._history = []          # last HAMPEL_WINDOW distances of each anchor (see hampel)

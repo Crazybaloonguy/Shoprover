@@ -115,6 +115,9 @@ def generate_launch_description():
                 # SCHED_FIFO priority of the ranging process (0 = normal);
                 # needs rtprio for the user, see README
                 'ranging_priority': 80,
+                # pose of the vehicle in odom straight from the odometry
+                # (no TF listener in follow_mode following); '' = TF only
+                'odom_topic': '/hoverboard_base_controller/odom',
             }],
         ),
     ])

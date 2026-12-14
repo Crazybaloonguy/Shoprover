@@ -62,6 +62,14 @@ the pose of the vehicle at that moment; the filter then runs on positions in
 this frame. filter_frame = odom: smooth (map jumps when AMCL corrects), as
 the Following Server wants it; goals for NavigateToPose are transformed into
 goal_frame (map) when they are sent.
+The pose of the vehicle in filter_frame comes straight from the odometry
+topic (odom_topic, nav_msgs/Odometry of the diff drive controller, the same
+pose it broadcasts as TF odom -> base_link) if filter_frame is its frame:
+one subscription instead of a TF listener on all of /tf (odometry, wheel
+joints, AMCL), less CPU on the Pi. In follow_mode following the node then
+has no TF listener at all. TF is still used for map (goals for
+NavigateToPose) and the costmap (hybrid), and as fallback if the odometry
+is missing or in another frame.
 The stamp of the goal is the current time, because the GoalUpdater ignores
 goals older than the current one.
 
@@ -80,7 +88,7 @@ import time
 
 import rclpy.time
 from geometry_msgs.msg import PoseStamped
-from rclpy.qos import DurabilityPolicy, QoSProfile
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import UInt16MultiArray
 from tf2_ros import Buffer, TransformListener
 
@@ -93,6 +101,7 @@ class UwbPublisher:
     STUCK_MOVE = 0.1    # m, moved less than this in stuck_time -> stuck
     STUCK_MARGIN = 0.5  # m, ... while the tag is further than follow_distance + this
     FOLLOW_FAILED_TO_CONTROL = 903  # FollowObject.Result error code: could not drive there
+    ODOM_MAX_AGE = 0.5  # s, older odometry is not used (controller stopped?)
 
     _STATUS = {0: 'unknown', 1: 'accepted', 2: 'executing', 3: 'canceling',
                4: 'succeeded', 5: 'canceled', 6: 'aborted'}
@@ -101,7 +110,8 @@ class UwbPublisher:
                  start_navigation=True, navigation_bt='', goal_min_move=0.3, goal_stop_distance=1.85,
                  goal_offset=1.0, follow_mode='navigate', filter_frame='odom',
                  tag_pose_topic='uwb/tag_pose', costmap_topic='/global_costmap/costmap',
-                 tag_clearance=0.8, free_time=1.5, stuck_time=3.0, follow_distance=1.7):
+                 tag_clearance=0.8, free_time=1.5, stuck_time=3.0, follow_distance=1.7,
+                 odom_topic='/hoverboard_base_controller/odom'):
         self._node = node
         self._goal_frame = goal_frame
         self._filter_frame = filter_frame or goal_frame
@@ -115,8 +125,6 @@ class UwbPublisher:
         # absolute name: the Following Server subscribes to exactly this topic
         self._tag_pose_topic = tag_pose_topic if tag_pose_topic.startswith('/') else '/' + tag_pose_topic
         self._tag_pose_pub = node.create_publisher(PoseStamped, self._tag_pose_topic, 10)
-        self._tf_buffer = Buffer()
-        self._tf_listener = TransformListener(self._tf_buffer, node)
 
         # navigation: publish_goal runs in the worker thread, the action
         # callbacks in the executor -> state under a lock
@@ -158,6 +166,19 @@ class UwbPublisher:
             from nav_msgs.msg import OccupancyGrid
             # volatile: matches publishers with and without transient local
             node.create_subscription(OccupancyGrid, costmap_topic, self._on_costmap, 1)
+        # pose of the vehicle: odometry topic, TF only where it is needed
+        self._odom = None               # (x, y, yaw, time.monotonic(), frame_id, child_frame_id)
+        if odom_topic:
+            from nav_msgs.msg import Odometry
+            # best effort, depth 1: only the newest pose counts (works with a reliable publisher)
+            node.create_subscription(Odometry, odom_topic, self._on_odom,
+                                     QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
+        self._tf_buffer = None
+        if not odom_topic or self._mode != 'following' or self._filter_frame != 'odom':
+            self._tf_buffer = Buffer()
+            self._tf_listener = TransformListener(self._tf_buffer, node)
+        node.get_logger().info('vehicle pose from %s%s' % (
+            odom_topic or 'TF', ', TF for map / costmap' if odom_topic and self._tf_buffer else ''))
         if start_navigation and self._mode != 'following':
             self._nav_bt = navigation_bt or self._follow_tag_bt()
             if self._nav_bt:
@@ -197,6 +218,19 @@ class UwbPublisher:
         -> ((x, y) of the tag, (x, y) of the vehicle), both in filter_frame,
            or None if the transform is missing
         """
+        odom = self._odom
+        if (odom is not None and odom[4] == self._filter_frame and odom[5] == 'base_link'
+                and time.monotonic() - odom[3] <= self.ODOM_MAX_AGE):
+            x, y, yaw = odom[0], odom[1], odom[2]
+            c, s = math.cos(yaw), math.sin(yaw)
+            return [(x + c * pos[0] - s * pos[1], y + s * pos[0] + c * pos[1]), (x, y)]
+        if self._tf_buffer is None:
+            self._node.get_logger().warning(
+                'no current odometry in %s (%s), point dropped' % (
+                    self._filter_frame, 'none yet' if odom is None else
+                    'frame %s -> %s, %.1f s old' % (odom[4], odom[5], time.monotonic() - odom[3])),
+                throttle_duration_sec=2.0)
+            return None
         try:
             return self._transform([pos, (0.0, 0.0)], 'base_link', self._filter_frame)
         except Exception as e:
@@ -214,11 +248,20 @@ class UwbPublisher:
         """
         if source == target:
             return [tuple(p) for p in points]
+        if self._tf_buffer is None:
+            raise RuntimeError('no TF listener (follow_mode following with odometry)')
         tf = self._tf_buffer.lookup_transform(target, source, rclpy.time.Time())
         t, q = tf.transform.translation, tf.transform.rotation
         yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
         c, s = math.cos(yaw), math.sin(yaw)
         return [(t.x + c * x - s * y, t.y + s * x + c * y) for x, y in points]
+
+    def _on_odom(self, msg):
+        """Odometry of the diff drive controller (executor thread): keep the newest pose."""
+        p, q = msg.pose.pose.position, msg.pose.pose.orientation
+        yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+        # one assignment: the worker thread always sees a complete pose
+        self._odom = (p.x, p.y, yaw, time.monotonic(), msg.header.frame_id, msg.child_frame_id)
 
     # --- following / switching (every round) --------------------------------
 
