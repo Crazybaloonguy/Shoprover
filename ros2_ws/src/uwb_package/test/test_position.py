@@ -205,6 +205,25 @@ class TestRounds(unittest.TestCase):
         node._handle_events([1, 2, 3], lambda: queue.pop(0))
         return seen
 
+    def test_debug_log_of_the_position(self):
+        node = make_node(ROVER)
+        node.offsets = [0.0, 0.0, 0.0]
+        node._publish_period = 1e9
+        node.get_coordinates = lambda d: (2.0, 0.0)
+        node.uwb_publisher = types.SimpleNamespace(
+            filter_frame='odom', publish_anchors=lambda a: None, update=lambda g, v: None,
+            to_filter_frame=lambda pos: ((5.0, 1.0), (3.0, 1.0)))
+        logs = []
+        log = lambda level: lambda text, **k: logs.append((level, text))
+        node.get_logger = lambda: types.SimpleNamespace(
+            info=log('info'), debug=log('debug'), warning=log('warning'), error=log('error'))
+        queue = [('range', 0, 0x10, 2.4, ''), ('range', 1, 0x10, 2.4, ''),
+                 ('range', 2, 0x10, 3.1, ''), None]
+        node._handle_events([1, 2, 3], lambda: queue.pop(0))
+        self.assertIn(('debug', 'tag base_link (2.00, 0.00) = 2.00 m at +0 deg | odom: tag (5.00, 1.00),'
+                                ' filtered (5.00, 1.00), rover (3.00, 1.00) | distances 2.40, 2.40, 3.10 m'),
+                      logs)
+
     def test_messages_of_the_process(self):
         logs = []
         self.run_events([

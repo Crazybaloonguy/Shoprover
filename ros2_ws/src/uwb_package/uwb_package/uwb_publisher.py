@@ -186,6 +186,11 @@ class UwbPublisher:
         msg.data = list(addresses)
         self._anchors_pub.publish(msg)
 
+    @property
+    def filter_frame(self):
+        """Fixed frame the tag is filtered and published in (filter_frame, e.g. odom)."""
+        return self._filter_frame
+
     def to_filter_frame(self, pos):
         """
         pos: (x, y) of the tag in m relative to the vehicle (base_link), just measured

@@ -213,6 +213,17 @@ Kalibrieren der `anchor_offsets`: Node mit `--ros-args --log-level uwb_node:=deb
 bekannten Stelle halten, einige hundert Runden loggen (`distance to tag ...`, Rohwerte ohne Offset), pro Anchor den
 Mittelwert bilden und `wahre Distanz − Mittelwert` eintragen. Am besten an 2–3 Stellen (z. B. 1 m, 3 m) messen und mitteln.
 
+Note: Mit `--ros-args --log-level uwb_node:=debug` schreibt der Node pro Runde eine Zeile, wo er den Tag sieht:
+
+```
+tag base_link (2.00, 0.35) = 2.03 m at +10 deg | odom: tag (5.12, 1.40), filtered (5.08, 1.37), rover (3.10, 1.02) | distances 1.52, 1.95, 2.48 m
+```
+
+`base_link`: x nach vorne, y nach links, Winkel positiv = links. `odom` (`filter_frame`): Tag ungefiltert, nach dem
+Kalman-Filter (das geht an den Following Server / als Ziel an Nav2) und Position des Rovers. `distances`: nach
+`anchor_offsets` und Hampel-Filter, in der Reihenfolge von `anchor_addresses`. Verworfene Runden:
+`round dropped (residual / no solution)`.
+
 Note: Der Tag muss auf genau so viele Anchors warten, wie `anchor_addresses` Einträge hat.
 
 Note: Mit nur einem angeschlossenen Modul `anchor_addresses: [1]` im Launch-File setzen (und den Tag auf

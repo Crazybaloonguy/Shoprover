@@ -276,12 +276,23 @@ class UwbNode(Node):
                 round_distances, distances = distances, [float('nan')] * len(anchors)
                 if complete:
                     pos = self.get_coordinates(round_distances)
+                    if pos is None:
+                        self.get_logger().debug('round dropped (residual / no solution), distances %s m'
+                                                % ', '.join('%.2f' % d for d in round_distances))
                     # into the fixed frame now, with the pose of the vehicle at this moment
                     fixed = self.uwb_publisher.to_filter_frame(pos) if pos is not None else None
                     if fixed is not None:
                         tag, vehicle = fixed
                         rounds += 1
                         goal = self.kalman(tag, now)                 # filter every round ...
+                        # debug only (one line per round): where the node sees the tag
+                        self.get_logger().debug(
+                            'tag base_link (%.2f, %.2f) = %.2f m at %+.0f deg | %s: tag (%.2f, %.2f),'
+                            ' filtered (%.2f, %.2f), rover (%.2f, %.2f) | distances %s m' % (
+                                pos[0], pos[1], math.hypot(pos[0], pos[1]),
+                                math.degrees(math.atan2(pos[1], pos[0])),
+                                self.uwb_publisher.filter_frame, tag[0], tag[1], goal[0], goal[1],
+                                vehicle[0], vehicle[1], ', '.join('%.2f' % d for d in round_distances)))
                         # ... Following Server + switching every round (uwb/tag_pose) ...
                         self.uwb_publisher.update(goal, vehicle)
                         # ... goal for NavigateToPose every publish_period
