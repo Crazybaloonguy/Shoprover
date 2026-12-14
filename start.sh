@@ -36,12 +36,8 @@ sleep 5
 #    slam_params_file:="$CONFIG/mapper_params_online_async.yaml" &
 sleep 5
 
-#ros2 launch nav2_bringup navigation_launch.py \
-#    use_sim_time:=false \
-#    params_file:="$CONFIG/nav2.yaml" &
-
-ros2 launch nav2_bringup bringup_launch.py use_sim_time:=false slam:=False \
+ros2 launch controller_package nav2.launch.py \
   params_file:="$CONFIG/nav2_a.yaml" \
-  map:=$REPO_DIR/map/shoprover.yaml &
+  map:="$REPO_DIR/map/semcon.yaml" &
 
 wait
