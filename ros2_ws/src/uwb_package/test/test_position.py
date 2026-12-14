@@ -19,6 +19,7 @@ import math
 import os
 import random
 import sys
+import time
 import types
 import unittest
 
@@ -53,7 +54,7 @@ def _stub_ros():
 _stub_ros()
 from uwb_package.uwb_node import UwbNode  # noqa: E402
 
-# Same as anchor_positions in launch/uwb.launch.py, keep both in sync.
+# Test layout (an older one); the anchors of the rover: ROVER below.
 ANCHORS = [(0.45, 0.0), (-0.5, 0.5), (-0.5, -0.5)]
 
 
@@ -198,7 +199,17 @@ class TestRounds(unittest.TestCase):
         node.uwb_publisher = types.SimpleNamespace(to_filter_frame=lambda pos: None,
                                                    publish_anchors=lambda a: None)
         logs = [] if logs is None else logs
-        log = lambda level: lambda text, **k: logs.append((level, text))
+        severity_at = {}
+
+        def log(level):
+            def write(text, **k):
+                # like rclpy: one call site (line) must always log with the same severity
+                caller = sys._getframe(1)
+                site = (caller.f_code.co_filename, caller.f_lineno)
+                if severity_at.setdefault(site, level) != level:
+                    raise ValueError('Logger severity cannot be changed between calls.')
+                logs.append((level, text))
+            return write
         node.get_logger = lambda: types.SimpleNamespace(
             info=log('info'), debug=log('debug'), warning=log('warning'), error=log('error'))
         queue = list(events) + [None]                # None: the ranging process has ended
@@ -227,7 +238,9 @@ class TestRounds(unittest.TestCase):
     def test_messages_of_the_process(self):
         logs = []
         self.run_events([
-            ('log', 'warning', 'no real-time priority'),
+            ('log', 'info', 'ranging process 1: real-time priority 80 (SCHED_FIFO)'),
+            ('log', 'warning', 'no real-time priority'),     # other severity, same handler
+            ('log', 'error', 'x'),
             ('registered', 0, 1, 0x10), ('registered', 1, 2, 0x10), ('registered', 2, 3, 0x10),
             ('text', 1, 0x10, 'Hallo 2'),
             ('stats', 5.0, 1200.0, 30, 3, 15400.0),
@@ -786,6 +799,33 @@ class TestOdometry(unittest.TestCase):
         self.on_odom(pub, 1.0, 2.0, 0.0, frame='map')         # not filter_frame
         tag, vehicle = pub.to_filter_frame((2.0, 0.0))
         self.assertEqual((tag, vehicle), ((12.0, 0.0), (10.0, 0.0)))
+
+
+class TestChain(unittest.TestCase):
+    """
+    Whole chain base_link -> odom: a tag at a known place in odom, the rover
+    somewhere in odom, turned; distances from the real anchors (ROVER) ->
+    get_coordinates (base_link) -> to_filter_frame with the odometry (odom)
+    must give the tag back.
+    """
+
+    def test_tag_back_in_odom(self):
+        from uwb_package.uwb_publisher import UwbPublisher
+        node = make_node(ROVER)
+        pub = UwbPublisher.__new__(UwbPublisher)
+        pub._filter_frame, pub._tf_buffer = 'odom', None
+        for rx, ry, yaw in [(0.0, 0.0, 0.0), (3.0, -1.0, math.pi / 2), (-2.0, 4.0, 2.5), (1.0, 1.0, -2.0)]:
+            pub._odom = (rx, ry, yaw, time.monotonic(), 'odom', 'base_link')
+            for tx, ty in [(rx + 2.0, ry + 0.5), (rx - 1.0, ry + 3.0), (rx + 0.3, ry - 4.0)]:
+                with self.subTest(rover=(rx, ry, yaw), tag=(tx, ty)):
+                    # where the tag is relative to the rover (base_link: x ahead, y left)
+                    c, s = math.cos(yaw), math.sin(yaw)
+                    bx, by = c * (tx - rx) + s * (ty - ry), -s * (tx - rx) + c * (ty - ry)
+                    pos = node.get_coordinates(distances_to(bx, by, ROVER))
+                    tag, vehicle = pub.to_filter_frame(pos)
+                    self.assertAlmostEqual(tag[0], tx, places=6)
+                    self.assertAlmostEqual(tag[1], ty, places=6)
+                    self.assertEqual(vehicle, (rx, ry))
 
 
 if __name__ == '__main__':

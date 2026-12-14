@@ -351,7 +351,8 @@ class UwbPublisher:
         data = grid.data
         for k in range(steps + 1):
             d = length * k / steps
-            i, j = int((vx + ux * d - ox) / res), int((vy + uy * d - oy) / res)
+            # floor, not int(): int(-0.3) = 0 would put a point left of / below the map into its first cell
+            i, j = math.floor((vx + ux * d - ox) / res), math.floor((vy + uy * d - oy) / res)
             if 0 <= i < w and 0 <= j < h and data[j * w + i] >= self.BLOCKED_COST:
                 return True
         return False

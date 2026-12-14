@@ -202,6 +202,7 @@ class UwbNode(Node):
             self._handle_events(anchors, self._ranging.receive)
         except Exception as e:
             self.get_logger().error('UWB failed: %s' % e)
+            self._ranging.stop()        # nobody reads its results any more
 
     def _handle_events(self, anchors, receive):
         """
@@ -224,8 +225,14 @@ class UwbNode(Node):
             now = time.monotonic()
             kind = event[0]
             if kind == 'log':
+                # one call per severity: rclpy refuses a second severity at the same line
                 _, level, text = event
-                getattr(self.get_logger(), level)(text)
+                if level == 'error':
+                    self.get_logger().error(text)
+                elif level == 'warning':
+                    self.get_logger().warning(text)
+                else:
+                    self.get_logger().info(text)
             elif kind == 'error':
                 self.get_logger().error(event[1])
             elif kind == 'registered':
