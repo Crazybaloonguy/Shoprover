@@ -125,9 +125,8 @@ Zuerst den Tag starten.
 
 Nach dem Handshake misst der Tag reihum den Abstand zu jedem Anchor (erst Anchor 0, dann 1, dann 2, je
 1 ms Pause dazwischen). Jeder Anchor bekommt dabei nur seine eigene Messung und berechnet den Abstand. Die Abstände stehen nur im
-Debug-Log (etwa 30 Zeilen/s). Dafür den Node direkt starten
-(`ros2 run uwb_package uwb_node --ros-args --log-level uwb_node:=debug`, Parameter dann per `-p`) oder im
-Launch-File beim Node `arguments=['--ros-args', '--log-level', 'uwb_node:=debug']` ergänzen:
+Debug-Log (etwa 30 Zeilen/s). Dafür das Launch-File mit `log_level:=debug` starten
+(`ros2 launch uwb_package uwb.launch.py log_level:=debug`):
 
 ```
 [uwb_node]: anchor 0x0002 (DW3000 1): distance to tag 0x0100: 2.97 m

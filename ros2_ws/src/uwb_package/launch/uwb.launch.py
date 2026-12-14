@@ -34,6 +34,9 @@ def generate_launch_description():
             'following_executable', default_value='opennav_following',
             description='executable of the Following Server (ros2 pkg executables opennav_following)'),
         DeclareLaunchArgument(
+            'log_level', default_value='info',
+            description='log level of uwb_node: info, or debug (distances + position every round)'),
+        DeclareLaunchArgument(
             'following_cmd_vel', default_value='cmd_vel_nav',
             description='topic the Following Server drives on: input of the velocity_smoother'),
         Node(
@@ -58,6 +61,7 @@ def generate_launch_description():
             package='uwb_package',
             executable='uwb_node',
             output='screen',
+            arguments=['--ros-args', '--log-level', ['uwb_node:=', LaunchConfiguration('log_level')]],
             parameters=[{
                 # One address per DW3000, in the order of the CS pins in
                 # driver/dw_platform/port.py (GPIO8, GPIO7, GPIO16). The tag
