@@ -37,7 +37,7 @@ sleep 5
 sleep 5
 
 ros2 launch controller_package nav2.launch.py \
-  params_file:="$CONFIG/nav2_a.yaml" \
+  params_file:="$CONFIG/nav2_amcl_new.yaml" \
   map:="$REPO_DIR/map/semcon.yaml" &
 
 wait
