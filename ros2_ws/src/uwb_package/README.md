@@ -79,7 +79,8 @@ Note: Nachrichtenformat (`commmunication_utils.py`), Handshake (`handshake.py`) 
    **Jumper J1 auf jedem EVB auf „Up“** stellen, damit die Module die 3,3 V vom Pi bekommen.
 
    Note: Der Node arbeitet mit Interrupts: Jedes Modul meldet über seine IRQ-Leitung, wenn ein Frame
-   angekommen oder gesendet ist oder ein Empfang abgelaufen ist. Ein Thread schläft im Kernel, bis eine
+   angekommen ist oder ein Empfang abgelaufen bzw. fehlgeschlagen ist („Frame gesendet“ ist bewusst aus, dabei ist
+   nichts zu tun). Ein Thread schläft im Kernel, bis eine
    steigende Flanke kommt, und arbeitet erst dann das Ereignis ab. Ohne angeschlossene IRQ-Leitungen
    empfängt der Node nichts.
 

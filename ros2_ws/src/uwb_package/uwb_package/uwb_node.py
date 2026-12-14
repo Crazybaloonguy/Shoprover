@@ -80,6 +80,7 @@ import time
 
 import rclpy
 from rclpy.executors import ExternalShutdownException
+from rclpy.logging import LoggingSeverity
 from rclpy.node import Node
 
 from uwb_package.ranging_process import RangingProcess
@@ -224,6 +225,8 @@ class UwbNode(Node):
                 return
             now = time.monotonic()
             kind = event[0]
+            # build the debug lines only if they are printed (level can change at runtime)
+            debug = self.get_logger().is_enabled_for(LoggingSeverity.DEBUG)
             if kind == 'log':
                 # one call per severity: rclpy refuses a second severity at the same line
                 _, level, text = event
@@ -276,8 +279,9 @@ class UwbNode(Node):
                     continue
                 # debug only (about 30 lines/s): --ros-args --log-level uwb_node:=debug
                 # raw value, before anchor_offsets (for calibrating them)
-                self.get_logger().debug('anchor 0x%04X (DW3000 %d): distance to tag 0x%04X: %.2f m'
-                                        % (anchors[device], device, tag_addr, distance))
+                if debug:
+                    self.get_logger().debug('anchor 0x%04X (DW3000 %d): distance to tag 0x%04X: %.2f m'
+                                            % (anchors[device], device, tag_addr, distance))
                 distances[device] = self.hampel(device, distance + self.offsets[device])
                 if device != len(anchors) - 1:
                     continue                                         # round not over yet
@@ -288,7 +292,7 @@ class UwbNode(Node):
                 round_distances, distances = distances, [float('nan')] * len(anchors)
                 if complete:
                     pos = self.get_coordinates(round_distances)
-                    if pos is None:
+                    if pos is None and debug:
                         self.get_logger().debug('round dropped (residual / no solution), distances %s m'
                                                 % ', '.join('%.2f' % d for d in round_distances))
                     # into the fixed frame now, with the pose of the vehicle at this moment
@@ -298,13 +302,14 @@ class UwbNode(Node):
                         rounds += 1
                         goal = self.kalman(tag, now)                 # filter every round ...
                         # debug only (one line per round): where the node sees the tag
-                        self.get_logger().debug(
-                            'tag base_link (%.2f, %.2f) = %.2f m at %+.0f deg | %s: tag (%.2f, %.2f),'
-                            ' filtered (%.2f, %.2f), rover (%.2f, %.2f) | distances %s m' % (
-                                pos[0], pos[1], math.hypot(pos[0], pos[1]),
-                                math.degrees(math.atan2(pos[1], pos[0])),
-                                self.uwb_publisher.filter_frame, tag[0], tag[1], goal[0], goal[1],
-                                vehicle[0], vehicle[1], ', '.join('%.2f' % d for d in round_distances)))
+                        if debug:
+                            self.get_logger().debug(
+                                'tag base_link (%.2f, %.2f) = %.2f m at %+.0f deg | %s: tag (%.2f, %.2f),'
+                                ' filtered (%.2f, %.2f), rover (%.2f, %.2f) | distances %s m' % (
+                                    pos[0], pos[1], math.hypot(pos[0], pos[1]),
+                                    math.degrees(math.atan2(pos[1], pos[0])),
+                                    self.uwb_publisher.filter_frame, tag[0], tag[1], goal[0], goal[1],
+                                    vehicle[0], vehicle[1], ', '.join('%.2f' % d for d in round_distances)))
                         # ... Following Server + switching every round (uwb/tag_pose) ...
                         self.uwb_publisher.update(goal, vehicle)
                         # ... goal for NavigateToPose every publish_period

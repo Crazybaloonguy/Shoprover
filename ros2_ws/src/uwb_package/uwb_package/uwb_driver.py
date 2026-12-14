@@ -11,7 +11,8 @@ driver/dw_platform/port.py); device i is the one on the i-th CS / IRQ pin.
 
 Interrupts:
   Each DW3000 raises its IRQ line when one of the enabled events happens
-  (frame sent, frame received, receive timeout, receive error). port.py has
+  (frame received, receive timeout, receive error; not "frame sent": nothing
+  has to happen then, see _Anchor.on_tx_done). port.py has
   a thread that sleeps in the kernel until such an edge comes and then runs
   _isr() for that device: it selects the device and calls dwt_isr(), which
   clears the events and calls the device's _Anchor callbacks. The callbacks
@@ -105,8 +106,11 @@ def init_dw3000(count):
     port.reset_dwic()       # shared RSTn: resets all devices at once
     time.sleep(0.002)       # INIT_RC -> IDLE_RC
 
-    irq_mask = (R.SYS_ENABLE_LO_TXFRS_ENABLE_BIT_MASK |     # frame sent
-                R.SYS_ENABLE_LO_RXFCG_ENABLE_BIT_MASK |     # good frame received
+    # No "frame sent" (TXFRS): nothing to do then (see _Anchor.on_tx_done),
+    # it only cost one interrupt per sent frame (~30/s, each a wake-up of
+    # the IRQ thread and several SPI transfers). The TX timestamp of the
+    # response is read from its register anyway (respond_finish).
+    irq_mask = (R.SYS_ENABLE_LO_RXFCG_ENABLE_BIT_MASK |     # good frame received
                 R.SYS_ENABLE_LO_RXFTO_ENABLE_BIT_MASK |     # receive timeouts
                 R.SYS_ENABLE_LO_RXPTO_ENABLE_BIT_MASK |
                 R.SYS_ENABLE_LO_RXPHE_ENABLE_BIT_MASK |     # receive errors
@@ -179,7 +183,9 @@ class _Anchor:
 
     def on_tx_done(self, cb):
         # Nothing to do: after REGISTER and the response the DW3000 turns its
-        # receiver on by itself (DWT_RESPONSE_EXPECTED).
+        # receiver on by itself (DWT_RESPONSE_EXPECTED). The TX interrupt is
+        # off (irq_mask in init_dw3000); dwt_isr may still call this when it
+        # finds the TX bits set while handling an RX interrupt.
         pass
 
     def on_rx_ok(self, cb):

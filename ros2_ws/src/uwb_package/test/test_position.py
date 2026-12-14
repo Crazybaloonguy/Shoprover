@@ -36,6 +36,7 @@ def _stub_ros():
     stubs = {
         'rclpy': {},
         'rclpy.executors': {'ExternalShutdownException': Exception},
+        'rclpy.logging': {'LoggingSeverity': types.SimpleNamespace(DEBUG=10)},
         'rclpy.node': {'Node': object},
         'rclpy.time': {'Time': object},
         'rclpy.qos': {'DurabilityPolicy': object, 'QoSProfile': object, 'ReliabilityPolicy': object},
@@ -190,7 +191,7 @@ class TestAnchors3D(unittest.TestCase):
 class TestRounds(unittest.TestCase):
     """_handle_events with scripted events instead of the DW3000s."""
 
-    def run_events(self, events, logs=None):
+    def run_events(self, events, logs=None, debug_on=True):
         node = make_node(ROVER)
         node.offsets = [0.0, 0.0, 0.0]
         node._publish_period = 0.0
@@ -211,12 +212,13 @@ class TestRounds(unittest.TestCase):
                 logs.append((level, text))
             return write
         node.get_logger = lambda: types.SimpleNamespace(
-            info=log('info'), debug=log('debug'), warning=log('warning'), error=log('error'))
+            info=log('info'), debug=log('debug'), warning=log('warning'), error=log('error'),
+            is_enabled_for=lambda severity: debug_on)
         queue = list(events) + [None]                # None: the ranging process has ended
         node._handle_events([1, 2, 3], lambda: queue.pop(0))
         return seen
 
-    def test_debug_log_of_the_position(self):
+    def test_debug_log_of_the_position(self, debug_on=True):
         node = make_node(ROVER)
         node.offsets = [0.0, 0.0, 0.0]
         node._publish_period = 1e9
@@ -227,13 +229,24 @@ class TestRounds(unittest.TestCase):
         logs = []
         log = lambda level: lambda text, **k: logs.append((level, text))
         node.get_logger = lambda: types.SimpleNamespace(
-            info=log('info'), debug=log('debug'), warning=log('warning'), error=log('error'))
+            info=log('info'), debug=log('debug'), warning=log('warning'), error=log('error'),
+            is_enabled_for=lambda severity: debug_on)
         queue = [('range', 0, 0x10, 2.4, ''), ('range', 1, 0x10, 2.4, ''),
                  ('range', 2, 0x10, 3.1, ''), None]
         node._handle_events([1, 2, 3], lambda: queue.pop(0))
+        if not debug_on:
+            return logs
         self.assertIn(('debug', 'tag base_link (2.00, 0.00) = 2.00 m at +0 deg | odom: tag (5.00, 1.00),'
                                 ' filtered (5.00, 1.00), rover (3.00, 1.00) | distances 2.40, 2.40, 3.10 m'),
                       logs)
+
+    def test_no_debug_lines_without_debug(self):
+        logs = self.test_debug_log_of_the_position(debug_on=False)
+        self.assertFalse([t for level, t in logs if level == 'debug'])
+        logs = []
+        self.run_events([('range', 0, 0x10, 1.0, ''), ('range', 1, 0x10, 1.1, ''),
+                         ('range', 2, 0x10, 1.2, '')], logs, debug_on=False)
+        self.assertFalse([t for level, t in logs if level == 'debug'])
 
     def test_messages_of_the_process(self):
         logs = []
