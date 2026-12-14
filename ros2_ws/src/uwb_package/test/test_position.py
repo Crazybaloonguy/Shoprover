@@ -177,7 +177,7 @@ class TestResidual(unittest.TestCase):
 class TestAnchors3D(unittest.TestCase):
 
     def test_anchors_at_different_heights(self):
-        # tag assumed at the mean height of the anchors: exact if it is there
+        # tag at the height the node calculates with (tag_z): exact
         anchors = [(0.52, 0.255, 0.30), (0.52, -0.255, 0.30), (-0.52, 0.18, 0.60)]
         node = make_node(anchors, h=0.40)
         for x, y in [(2.0, 0.0), (3.0, 1.0), (1.5, -1.0)]:
@@ -186,6 +186,21 @@ class TestAnchors3D(unittest.TestCase):
                 self.assertAlmostEqual(pos[0], x, places=5)
                 self.assertAlmostEqual(pos[1], y, places=5)
                 self.assertAlmostEqual(node._trilaterate(distances_to(x, y, anchors, h=0.40))[0], x, places=5)
+
+
+class TestTagHeight(unittest.TestCase):
+
+    def test_fixed_height(self):
+        self.assertEqual(UwbNode.TAG_HEIGHT, 1.70)
+
+    def test_tag_at_1_70_above_lower_anchors(self):
+        anchors = [(0.52, 0.255, 0.50), (0.52, -0.255, 0.50), (-0.52, 0.18, 0.50)]
+        node = make_node(anchors, h=UwbNode.TAG_HEIGHT)
+        for x, y in [(1.0, 0.0), (2.0, 0.5), (4.0, -1.0), (-2.0, 1.0)]:
+            with self.subTest(tag=(x, y)):
+                pos = node.get_coordinates(distances_to(x, y, anchors, h=1.70))
+                self.assertAlmostEqual(pos[0], x, places=5)
+                self.assertAlmostEqual(pos[1], y, places=5)
 
 
 class TestRounds(unittest.TestCase):

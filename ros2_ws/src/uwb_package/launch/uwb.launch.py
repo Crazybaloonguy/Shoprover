@@ -64,8 +64,9 @@ def generate_launch_description():
                 # must wait for as many anchors.
                 'anchor_addresses': [1, 2, 3],
                 # x, y, z per anchor in m relative to base_link (antenna middle).
-                # z: height above base_link; with all anchors at the same
-                # height its value does not matter (tag assumed at that height).
+                # z: real height above base_link (measure it!): the tag is taken
+                # at a fixed 1.70 m above base_link (TAG_HEIGHT in uwb_node.py),
+                # the height difference goes into every distance.
                 'anchor_positions': [0.52, 0.255, 0.0,   0.52, -0.255, 0.0,   -0.52, 0.18, 0.0],
                 # Added to each measured distance (m), same order: true - measured,
                 # mean over a few hundred rounds (debug log, raw values). From

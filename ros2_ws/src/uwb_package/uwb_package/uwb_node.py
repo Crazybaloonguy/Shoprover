@@ -100,6 +100,9 @@ class UwbNode(Node):
     HAMPEL_MIN = 0.15       # m ... but at least this far (the spread of a tag standing still is
                             # ~1 cm, normal noise must not count as outlier)
     FIT_ITERATIONS = 10     # max. Gauss-Newton steps in _fit
+    TAG_HEIGHT = 1.70       # m, fixed height of the tag above base_link (z, like anchor_positions);
+                            # not estimated: with the anchors at one height close together an
+                            # estimate is mostly noise (see get_coordinates)
     MAX_RESIDUAL = 0.25     # m, a distance further off than this from the fitted position
                             # (e.g. NLOS: signal through a body or reflected) -> round dropped
     DISTANCE_MIN = -0.5     # m, plausible distances; outside -> measurement dropped (a broken
@@ -152,7 +155,7 @@ class UwbNode(Node):
                                           stuck_time=float(self.get_parameter('stuck_time').value),
                                           follow_distance=float(self.get_parameter('follow_distance').value),
                                           odom_topic=self.get_parameter('odom_topic').value)
-        self.tag_z = 0.0            # assumed height of the tag, m (set in _run, see get_coordinates)
+        self.tag_z = self.TAG_HEIGHT    # height of the tag above base_link, m (fixed, see get_coordinates)
         self._residual_drops = 0    # rounds dropped by the residual check since the last stats line
         self._history = []          # last HAMPEL_WINDOW distances of each anchor (see hampel)
         self._hampel_fixes = 0      # distances replaced by the Hampel filter since the last stats line
@@ -179,8 +182,6 @@ class UwbNode(Node):
             return
         self.positions = [(float(flat[i]), float(flat[i + 1]), float(flat[i + 2]))
                           for i in range(0, len(flat), 3)]
-        # height of the tag unknown: assumed at the mean height of the anchors
-        self.tag_z = sum(p[2] for p in self.positions) / len(self.positions)
         offsets = [float(o) for o in self.get_parameter('anchor_offsets').value]
         if offsets == [0.0]:                          # default: not calibrated
             offsets = [0.0] * len(anchors)
@@ -360,11 +361,13 @@ class UwbNode(Node):
         already added) -> (x, y) of the tag relative to the vehicle, or None
         (no unique solution, or a distance does not fit, see _fit)
 
-        The anchors are at (x, y, z) (anchor_positions); the height of the tag
-        is unknown and taken as tag_z = mean height of the anchors. With all
-        anchors at the same height (now) that is h = 0 and puts the tag about
-        h^2 / (2 * distance) too far away, h = real height difference:
-        h = 0.25 m -> 1.6 cm at 2 m; h = 1 m -> 25 cm at 2 m, 12 cm at 4 m.
+        The anchors are at (x, y, z) (anchor_positions); the tag at the fixed
+        height tag_z = TAG_HEIGHT above base_link (not estimated). So the z of
+        the anchors must be their real height above base_link: the height
+        difference goes into every distance. If the tag is in fact dz higher
+        or lower than TAG_HEIGHT, it appears about H*dz / r too near / far
+        (H = height difference tag - anchors, r = horizontal distance), e.g.
+        H = 1.2 m, dz = 0.2 m: 12 cm at 2 m, 6 cm at 4 m.
 
         1. _trilaterate: linear start value. With 3 anchors it fits every
            distance exactly, also wrong ones: an error of a few cm in one
@@ -373,11 +376,9 @@ class UwbNode(Node):
            unknowns, errors are spread over all of them instead; a distance
            that still does not fit drops the round.
 
-        The height cannot be estimated with anchors at the same height close
-        together: an estimate is only what is left over of all distance
-        errors (a few cm of offset give anything from 0 to 1 m). That needs
-        an anchor at a clearly different height (+-0.3 m or more, z in
-        anchor_positions); then tag_z can become a third unknown of _fit.
+        The height is not estimated: with the anchors at the same height
+        close together an estimate is only what is left over of all distance
+        errors (a few cm of offset give anything from 0 to 1 m).
         """
         pos = self._trilaterate(distances)
         if pos is None:

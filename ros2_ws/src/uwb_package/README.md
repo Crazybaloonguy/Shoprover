@@ -184,11 +184,12 @@ Abstände haben deshalb einen konstanten Fehler.
 | `ranging_priority` | `80` | Echtzeit-Priorität (`SCHED_FIFO`, 1–99) des Ranging-Prozesses, `0` = normale Priorität; braucht `rtprio` für den Benutzer (siehe Einrichtung, Punkt 5) |
 | `anchor_offsets` | `[0.0, …]` (Launch: kalibriert) | wird zu jeder gemessenen Distanz addiert (m), ein Wert pro Anchor, gleiche Reihenfolge wie `anchor_addresses`: wahre Distanz − gemessene (Mittel über einige hundert Runden). Gleicht den festen Fehler jedes Moduls aus (Antennen-Delay, ±10 cm) |
 
-Note: Die Höhe des Tags ist unbekannt und wird als mittlere Höhe der Anchors (z) angenommen. Bei gleich hohen Anchors
-(jetzt) erscheint der Tag dadurch etwa h²/(2·Abstand) zu weit weg (h = echter Höhenunterschied; 0,25 m: 1,6 cm bei 2 m;
-1 m: 25 cm bei 2 m, 12 cm bei 4 m). Schätzen lässt sie sich mit gleich hohen, dicht beieinander liegenden Anchors nicht
-zuverlässig (es bleibt nur der Rest aller Distanzfehler übrig); dafür bräuchte es einen Anchor auf deutlich anderer
-Höhe (≥ 0,3 m, z in `anchor_positions`).
+Note: Die Höhe des Tags ist fest **1,70 m über `base_link`** (`TAG_HEIGHT` in `uwb_node.py`), sie wird nicht geschätzt
+(mit gleich hohen, dicht beieinander liegenden Anchors wäre die Schätzung fast nur Rauschen). Deshalb muss z in
+`anchor_positions` die **echte Höhe jedes Anchors über `base_link`** sein: der Höhenunterschied steckt in jeder Distanz.
+Trägt die Person den Tag dz höher/tiefer als 1,70 m, erscheint er etwa H·dz/r zu nah/weit (H = Höhenunterschied
+Tag – Anchors, r = waagrechter Abstand; z. B. H = 1,2 m, dz = 0,2 m: 12 cm bei 2 m, 6 cm bei 4 m). `base_link` liegt
+in der Radachsenmitte, ca. 9 cm über dem Boden.
 
 Note: Die Position wird per Least Squares über alle Distanzen bestimmt (Startwert linear). Passt danach eine Distanz
 um mehr als 0,25 m nicht (`MAX_RESIDUAL`, z. B. NLOS: Signal durch einen Körper oder reflektiert), wird die ganze
