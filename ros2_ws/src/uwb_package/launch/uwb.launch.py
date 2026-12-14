@@ -112,6 +112,9 @@ def generate_launch_description():
                 'free_time': 1.5,        # s free before following again
                 'stuck_time': 3.0,       # s not moving while the tag is far -> planner
                 'follow_distance': 1.7,  # = desired_distance in config/following.yaml
+                # SCHED_FIFO priority of the ranging process (0 = normal);
+                # needs rtprio for the user, see README
+                'ranging_priority': 80,
             }],
         ),
     ])

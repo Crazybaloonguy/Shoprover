@@ -5,7 +5,7 @@
 following_server:
   ros__parameters:
     enable_stamped_cmd_vel: true      # like the rest of Nav2 in config/nav2_a.yaml
-    controller_frequency: 20.0        # Pi: 50 (default) is more than needed at walking pace
+    controller_frequency: 10.0        # Pi: 50 (default) is more than needed at walking pace, CPU for the ranging
     detection_timeout: 2.0            # s without /uwb/tag_pose -> retry, after max_retries abort
     rotate_to_object_timeout: 10.0
     static_object_timeout: -1.0       # -1: keep following a person standing still

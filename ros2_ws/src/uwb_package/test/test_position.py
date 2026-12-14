@@ -189,45 +189,38 @@ class TestAnchors3D(unittest.TestCase):
 class TestRounds(unittest.TestCase):
     """_handle_events with scripted events instead of the DW3000s."""
 
-    def run_events(self, events):
-        from uwb_package import uwb_node as un
+    def run_events(self, events, logs=None):
         node = make_node(ROVER)
         node.offsets = [0.0, 0.0, 0.0]
         node._publish_period = 0.0
         seen = []
         node.get_coordinates = lambda d: seen.append(list(d))     # record what is computed
-        node.uwb_publisher = types.SimpleNamespace(to_filter_frame=lambda pos: None)
+        node.uwb_publisher = types.SimpleNamespace(to_filter_frame=lambda pos: None,
+                                                   publish_anchors=lambda a: None)
+        logs = [] if logs is None else logs
+        log = lambda level: lambda text, **k: logs.append((level, text))
         node.get_logger = lambda: types.SimpleNamespace(
-            info=lambda *a, **k: None, debug=lambda *a, **k: None, warning=lambda *a, **k: None)
-        stubs = {   # driver modules need the Pi (fcntl, spidev); only these names are used
-            'uwb_package.driver.ranging': types.SimpleNamespace(
-                take_slack=lambda: (None, 0, 0), POLL_RX_TO_RESP_TX_DLY_UUS=0),
-            'uwb_package.driver.commmunication_utils': types.SimpleNamespace(MSG_TEXT=-1),
-        }
-        import uwb_package.driver as driver_pkg
-        saved_mods = {k: sys.modules.get(k) for k in stubs}
-        saved_attrs = {k.rsplit('.', 1)[1]: getattr(driver_pkg, k.rsplit('.', 1)[1], None) for k in stubs}
-        queue = list(events) + [None]
-        saved_receive = un.uwb_driver.receive_event
-        try:
-            sys.modules.update(stubs)
-            for k, v in stubs.items():
-                setattr(driver_pkg, k.rsplit('.', 1)[1], v)
-            un.uwb_driver.receive_event = lambda: queue.pop(0)
-            node._handle_events([1, 2, 3])
-        finally:
-            un.uwb_driver.receive_event = saved_receive
-            for k, v in saved_mods.items():
-                if v is None:
-                    sys.modules.pop(k, None)
-                else:
-                    sys.modules[k] = v
-            for k, v in saved_attrs.items():
-                if v is None:
-                    delattr(driver_pkg, k)
-                else:
-                    setattr(driver_pkg, k, v)
+            info=log('info'), debug=log('debug'), warning=log('warning'), error=log('error'))
+        queue = list(events) + [None]                # None: the ranging process has ended
+        node._handle_events([1, 2, 3], lambda: queue.pop(0))
         return seen
+
+    def test_messages_of_the_process(self):
+        logs = []
+        self.run_events([
+            ('log', 'warning', 'no real-time priority'),
+            ('registered', 0, 1, 0x10), ('registered', 1, 2, 0x10), ('registered', 2, 3, 0x10),
+            ('text', 1, 0x10, 'Hallo 2'),
+            ('stats', 5.0, 1200.0, 30, 3, 15400.0),
+            ('error', 'UWB failed: x'),
+        ], logs)
+        self.assertIn(('warning', 'no real-time priority'), logs)
+        self.assertTrue(any(l == 'info' and t.startswith('ready: anchors 0x0001, 0x0002, 0x0003')
+                            for l, t in logs))
+        self.assertTrue(any('"Hallo 2"' in t for _, t in logs))
+        self.assertTrue(any('response slack min 1200 us of 15400 us (30 sends, 3 late)' in t
+                            for _, t in logs))
+        self.assertIn(('error', 'UWB failed: x'), logs)
 
     def test_failed_anchor_does_not_mix_rounds(self):
         seen = self.run_events([

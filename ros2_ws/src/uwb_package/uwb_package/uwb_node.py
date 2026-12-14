@@ -16,9 +16,11 @@ that, a Hampel filter per anchor replaces single outliers of the distances
 with a velocity model after every round; every publish_period the
 filtered position is published on goal_update (goal for Nav2), but only if
 the tag moved at least goal_min_move since the last published goal. The DW3000s are driven by
-their interrupts (see uwb_driver.py); a worker thread sleeps until they
-deliver a result, so the node keeps spinning while it waits for the tag. Progress
-and results go out through UwbPublisher.
+their interrupts (see uwb_driver.py), in a process of their own
+(ranging_process.py): the answer to the tag is due within ~15 ms and must
+not wait for the GIL of this process (rclpy, TF). A worker thread sleeps
+until that process sends a result, so the node keeps spinning while it
+waits for the tag. Progress and results go out through UwbPublisher.
 
 Parameters:
   anchor_addresses  addresses of the anchors, one per DW3000, e.g. [1, 2, 3]
@@ -62,6 +64,10 @@ Parameters:
   start_navigation  start NavigateToPose with the first goal (default true)
   navigation_bt     behavior tree for NavigateToPose (default empty =
                     behavior_trees/follow_tag.xml of this package)
+  ranging_priority  real-time priority (SCHED_FIFO, 1..99) of the ranging
+                    process (default 80; 0 = normal priority). Needs rtprio
+                    for the user (see README), otherwise a warning and normal
+                    priority.
 """
 
 import collections
@@ -73,7 +79,7 @@ import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 
-from uwb_package import uwb_driver
+from uwb_package.ranging_process import RangingProcess
 from uwb_package.uwb_publisher import UwbPublisher
 
 
@@ -89,7 +95,6 @@ class UwbNode(Node):
     HAMPEL_K = 3.0          # a distance more than K * spread (MAD) from the median is an outlier ...
     HAMPEL_MIN = 0.15       # m ... but at least this far (the spread of a tag standing still is
                             # ~1 cm, normal noise must not count as outlier)
-    STATS_PERIOD = 5.0      # s between two log lines with the slack of the responses
     FIT_ITERATIONS = 10     # max. Gauss-Newton steps in _fit
     MAX_RESIDUAL = 0.25     # m, a distance further off than this from the fitted position
                             # (e.g. NLOS: signal through a body or reflected) -> round dropped
@@ -122,6 +127,7 @@ class UwbNode(Node):
         self.declare_parameter('free_time', 1.5)
         self.declare_parameter('stuck_time', 3.0)
         self.declare_parameter('follow_distance', 1.7)
+        self.declare_parameter('ranging_priority', 80)
         self._publish_period = float(self.get_parameter('publish_period').value)
 
         self.uwb_publisher = UwbPublisher(self,
@@ -150,6 +156,8 @@ class UwbNode(Node):
         self._kf_time = 0.0         # time of the last accepted point, s (time.monotonic)
         self._kf_drops = 0          # outliers dropped in a row (see kalman)
         self._stop = threading.Event()
+        self._ranging = None        # RangingProcess, once the parameters are checked
+        self._lock = threading.Lock()   # _ranging / _stop between worker and destroy_node
         self._worker = threading.Thread(target=self._run, daemon=True)
         self._worker.start()
 
@@ -176,59 +184,68 @@ class UwbNode(Node):
             return
         self.offsets = offsets
         self.get_logger().info('anchor offsets %s m' % ', '.join('%+.3f' % o for o in offsets))
+        with self._lock:
+            if self._stop.is_set():
+                return                                      # node is shutting down
+            try:
+                self._ranging = RangingProcess(anchors, int(self.get_parameter('ranging_priority').value))
+            except Exception as e:
+                self.get_logger().error('could not start the ranging process: %s' % e)
+                return
+        self.get_logger().info('ranging process started (pid %d)' % self._ranging.pid)
         try:
-            self.get_logger().info('initialising %d anchors at addresses %s' % (
-                len(anchors), ', '.join('0x%04X' % a for a in anchors)))
-            uwb_driver.init_dw3000(len(anchors))
-
-            registered = [] # make sure the tag is running first, otherwise the anchors will never register
-            for device, addr in enumerate(anchors):
-                self.get_logger().info('anchor 0x%04X: registering at the tag' % addr)
-                tag_addr = uwb_driver.register(device, addr, self._stop)
-                if tag_addr is None:
-                    return                                  # node is shutting down
-                registered.append(addr)
-                self.uwb_publisher.publish_anchors(registered)
-                self.get_logger().info('anchor 0x%04X: registered at tag 0x%04X' % (addr, tag_addr))
-
-            self.get_logger().info('ready: anchors %s registered at tag 0x%04X' % (
-                ', '.join('0x%04X' % a for a in registered), tag_addr))
-
-            self._handle_events(anchors)
+            self._handle_events(anchors, self._ranging.receive)
         except Exception as e:
             self.get_logger().error('UWB failed: %s' % e)
 
-    def _handle_events(self, anchors):
+    def _handle_events(self, anchors, receive):
         """
-        Listen on all anchors: turn every complete round of distances into a
-        filtered position and publish it every publish_period, log text
-        messages (e.g. the tag's "Hallo <address>" test, see
-        driver/handshake.py), and every STATS_PERIOD the rate of the rounds
-        and the slack of the responses.
+        Handle the messages of the ranging process (receive(), see
+        ranging_process.py) until it has ended: turn every complete round
+        of distances into a filtered position and publish it every
+        publish_period, log text messages (e.g. the tag's "Hallo <address>"
+        test, see driver/handshake.py), and with every 'stats' message the
+        rate of the rounds and the slack of the responses.
         """
-        from uwb_package.driver import commmunication_utils as cu
-        from uwb_package.driver import ranging
-
         distances = [float('nan')] * len(anchors)
         self._history = [collections.deque(maxlen=self.HAMPEL_WINDOW) for _ in anchors]
-        t_publish = t_stats = time.monotonic()
+        t_publish = time.monotonic()
         rounds = 0                                       # complete rounds since the last stats line
+        registered = []
         while True:
-            event = uwb_driver.receive_event()   # sleeps until an interrupt delivered something
+            event = receive()                    # sleeps until the process sends something
             if event is None:
                 return
             now = time.monotonic()
-            if now - t_stats >= self.STATS_PERIOD:
+            kind = event[0]
+            if kind == 'log':
+                _, level, text = event
+                getattr(self.get_logger(), level)(text)
+            elif kind == 'error':
+                self.get_logger().error(event[1])
+            elif kind == 'registered':
+                _, device, addr, tag_addr = event
+                registered.append(addr)
+                self.uwb_publisher.publish_anchors(registered)
+                self.get_logger().info('anchor 0x%04X: registered at tag 0x%04X' % (addr, tag_addr))
+                if len(registered) == len(anchors):
+                    self.get_logger().info('ready: anchors %s registered at tag 0x%04X' % (
+                        ', '.join('0x%04X' % a for a in registered), tag_addr))
+            elif kind == 'text':
+                _, device, src, text = event
+                self.get_logger().info('anchor 0x%04X (DW3000 %d) got from tag 0x%04X: "%s"' % (
+                    anchors[device], device, src, text))
+            elif kind == 'stats':
                 # slack of the responses: how far POLL_RX_TO_RESP_TX_DLY_UUS could be lowered
-                slack_min, sends, late = ranging.take_slack()
+                _, period, slack_min, sends, late, delay_us = event
                 self.get_logger().info(
                     '%.1f rounds/s, %d distances replaced (hampel), %d rounds dropped (residual),'
                     ' response slack min %s us of %.0f us (%d sends, %d late)' % (
-                        rounds / (now - t_stats), self._hampel_fixes, self._residual_drops,
+                        rounds / period, self._hampel_fixes, self._residual_drops,
                         '-' if slack_min is None else '%.0f' % slack_min,
-                        ranging.POLL_RX_TO_RESP_TX_DLY_UUS * 512 / 499.2, sends, late))
-                t_stats, rounds, self._residual_drops, self._hampel_fixes = now, 0, 0, 0
-            if event[0] == 'range':
+                        delay_us, sends, late))
+                rounds, self._residual_drops, self._hampel_fixes = 0, 0, 0
+            elif kind == 'range':
                 _, device, tag_addr, distance, why = event
                 if distance is None:
                     self.get_logger().warning('anchor 0x%04X (DW3000 %d): ranging with tag 0x%04X failed: %s'
@@ -271,18 +288,15 @@ class UwbNode(Node):
                         if now - t_publish >= self._publish_period:
                             self.uwb_publisher.publish_goal(goal, vehicle)
                             t_publish = now
-            else:
-                _, device, (code, src, _, payload) = event
-                if code == cu.MSG_TEXT:
-                    self.get_logger().info('anchor 0x%04X (DW3000 %d) got from tag 0x%04X: "%s"' % (
-                        anchors[device], device, src, payload.decode('utf-8', 'replace')))
 
     def destroy_node(self):
-        self._stop.set()
-        uwb_driver.cancel_receive()     # wake the worker if it waits in receive_event()
-        self._worker.join(timeout=2.0)
+        with self._lock:
+            self._stop.set()
+            ranging = self._ranging
         self.uwb_publisher.cancel_navigation()      # rover stops when the node ends
-        uwb_driver.shutdown()
+        if ranging is not None:
+            ranging.stop()          # transceivers off; the worker gets EOF and ends
+        self._worker.join(timeout=2.0)
         super().destroy_node()
 
     def hampel(self, device, distance):

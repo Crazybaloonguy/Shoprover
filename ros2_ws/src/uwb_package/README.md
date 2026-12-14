@@ -10,6 +10,7 @@ danach die Abstandsmessungen des Tags und veröffentlicht Zustand und Abstände.
 | `uwb_package/uwb_node.py` | Node: DW3000 starten, Anchors beim Tag registrieren |
 | `uwb_package/uwb_publisher.py` | Publisher für die UWB-Daten |
 | `uwb_package/uwb_driver.py` | Initialisiert den DW3000 für den Node |
+| `uwb_package/ranging_process.py` | Eigener Prozess für die DW3000 (Registrieren, Antworten), schickt die Distanzen an den Node |
 | `uwb_package/driver/` | DW3000-Treiber für den Pi |
 | `uwb_package/driver/decadriver/` | DW3000-Registertreiber |
 | `uwb_package/driver/dw_platform/` | Pi-spezifisch: Pins, SPI, Reset, IRQ |
@@ -90,6 +91,24 @@ Note: Nachrichtenformat (`commmunication_utils.py`), Handshake (`handshake.py`) 
 
    Andere Verkabelung: `PINS` in `uwb_package/driver/dw_platform/port.py` anpassen.
 
+5. Echtzeit-Priorität für den Ranging-Prozess erlauben
+
+   Der Tag erwartet die Antwort auf seinen POLL nach ca. 15 ms. Die DW3000 laufen deshalb in einem eigenen Prozess
+   (`ranging_process.py`, ohne ROS, eigener GIL), der sich auf `SCHED_FIFO` mit `ranging_priority` (Standard 80) setzt.
+   Damit läuft er vor Nav2, sobald ein Interrupt kommt. Einmalig erlauben:
+
+   ```bash
+   sudo groupadd -f realtime
+   sudo usermod -aG realtime $USER
+   echo '@realtime - rtprio 99' | sudo tee /etc/security/limits.d/realtime.conf
+   # neu anmelden (bzw. Pi neu starten), dann prüfen:
+   ulimit -r                                  # muss 99 zeigen
+   ```
+
+   Ohne diese Freigabe läuft der Prozess mit normaler Priorität und schreibt beim Start eine Warnung
+   (`no real-time priority`). Erfolgreich: `ranging process <pid>: real-time priority 80 (SCHED_FIFO)`.
+   Prüfen im Betrieb: `ps -eLo pid,tid,cls,rtprio,comm | grep -i -e FF` zeigt die Threads mit `FF 80`.
+
 ---
 ## Bauen und starten
 
@@ -160,6 +179,7 @@ Abstände haben deshalb einen konstanten Fehler.
 | `goal_stop_distance` | `1.85` | Abstand Tag – Mitte des Rovers (m), unter dem keine neuen Ziele gesendet werden, bis der Tag wieder weiter weg ist; Front liegt 0,85 m vor der Mitte, 1,85 = Person ca. 1 m vor der Front |
 | `goal_offset` | `1.0` | das Ziel für Nav2 liegt so weit (m) vor dem Tag, Richtung Fahrzeug. Der LiDAR sieht die Person, der Tag liegt in ihrem Hindernis in der Costmap, dorthin kann Nav2 nicht planen. Muss größer sein als Beinradius + halbe Footprint-Breite + Padding (ca. 0,15 + 0,31 + 0,10 m) |
 | `anchor_positions` | siehe Launch-File | Position jedes Anchors (Antennenmitte) in m relativ zu `base_link` als flache Liste `[x0, y0, z0, x1, y1, z1, …]`, gleiche Reihenfolge wie `anchor_addresses`; alle Werte als Float (`0.0`, nicht `0`) |
+| `ranging_priority` | `80` | Echtzeit-Priorität (`SCHED_FIFO`, 1–99) des Ranging-Prozesses, `0` = normale Priorität; braucht `rtprio` für den Benutzer (siehe Einrichtung, Punkt 5) |
 | `anchor_offsets` | `[0.0, …]` (Launch: kalibriert) | wird zu jeder gemessenen Distanz addiert (m), ein Wert pro Anchor, gleiche Reihenfolge wie `anchor_addresses`: wahre Distanz − gemessene (Mittel über einige hundert Runden). Gleicht den festen Fehler jedes Moduls aus (Antennen-Delay, ±10 cm) |
 
 Note: Die Höhe des Tags ist unbekannt und wird als mittlere Höhe der Anchors (z) angenommen. Bei gleich hohen Anchors
