@@ -73,9 +73,9 @@ def generate_launch_description():
                 # the height difference goes into every distance.
                 # y > 0 = left (seen from behind, in driving direction).
                 # 0x0001 (GPIO8) front right, 0x0002 (GPIO7) front left, 0x0003
-                # (GPIO16) rear: the two front ones were swapped before (y mirrored:
-                # the rover turned away from the tag and spun on the spot).
-                'anchor_positions': [0.52, -0.255, 0.0,   0.52, 0.255, 0.0,   -0.52, 0.18, 0.0],
+                # (GPIO16) rear right. Before, all y had the wrong sign (layout
+                # mirrored: the rover turned away from the tag and spun on the spot).
+                'anchor_positions': [0.52, -0.255, 0.0,   0.52, 0.255, 0.0,   -0.52, -0.18, 0.0],
                 # Added to each measured distance (m), same order: true - measured,
                 # mean over a few hundred rounds (debug log, raw values). From
                 # a calibration at ~0.8 m and ~1.9 m; check again at ~3 m.
