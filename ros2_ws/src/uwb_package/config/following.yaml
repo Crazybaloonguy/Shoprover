@@ -33,12 +33,9 @@ following_server:
       v_linear_max: 0.5               # = max_velocity of the velocity_smoother
       v_angular_max: 0.8              # = max_velocity (rotation) of the velocity_smoother
       slowdown_radius: 0.5
-      # stop before obstacles on the way (local costmap); the uwb_node then
-      # switches to the planner (hybrid). The collision_monitor brakes anyway.
-      use_collision_detection: true
-      costmap_topic: "local_costmap/costmap_raw"
-      footprint_topic: "local_costmap/published_footprint"
+      # Must be false: the Following Server refuses to start otherwise ("Collision
+      # detection is not supported in the following server"). Obstacles: the
+      # collision_monitor brakes (cmd_vel chain), the uwb_node switches to the
+      # planner when the way to the tag is blocked (hybrid).
+      use_collision_detection: false
       transform_tolerance: 0.1
-      projection_time: 1.0
-      simulation_step: 0.1
-      dock_collision_threshold: 0.3

@@ -314,9 +314,9 @@ ros2 pkg executables opennav_following              # Name des Programms; weicht
 ros2 topic info /cmd_vel_nav                        # Eingang des velocity_smoother; sonst following_cmd_vel:=<topic>
 ```
 
-Note: Hält die Kollisionsprüfung des Servers (`controller.use_collision_detection`) wegen der Zielperson selbst an,
-schaltet `hybrid` immer wieder auf den Planer: dann in `config/following.yaml` auf `false` setzen (der Collision Monitor
-bremst trotzdem, die Wegprüfung des Nodes schaltet weiterhin um).
+Note: Der Following Server hat keine eigene Kollisionsprüfung (`controller.use_collision_detection` muss `false`
+sein, sonst startet er nicht). Vor Hindernissen bremst der Collision Monitor; `hybrid` schaltet bei blockiertem Weg auf
+den Planer.
 
 Note: `goal_frame` muss der globale Frame von Nav2 sein (`map`, siehe `global_frame` in der Nav2-Konfiguration).
 
