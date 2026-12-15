@@ -52,10 +52,10 @@ controller_server:
     FollowPath:
       plugin: "nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController"
       desired_linear_vel: 0.5
-      lookahead_dist: 0.7               # kleiner -> schneidet Kurven weniger ab
-      min_lookahead_dist: 0.4
-      max_lookahead_dist: 1.0
-      lookahead_time: 1.5
+      lookahead_dist: 0.9               # Mittelweg: 0.7 eierte, 1.0 schnitt Kurven
+      min_lookahead_dist: 0.6
+      max_lookahead_dist: 1.2
+      lookahead_time: 1.8
       use_velocity_scaled_lookahead_dist: true
       min_approach_linear_velocity: 0.3
       approach_velocity_scaling_dist: 0.6
