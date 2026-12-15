@@ -84,8 +84,10 @@ controller_server:
       CostCritic:
         enabled: true
         cost_power: 1
-        cost_weight: 3.81
+        cost_weight: 2.0                # 3.81 -> blieb vor engen Stellen stehen, 2.0 im Test ok
         critical_cost: 300.0
+        near_collision_cost: 254        # 253 = inscribed: bei Footprint-Pruefung lag die Kante in Tuer/Gang
+                                        # immer im Saum -> Strafe 300 je Punkt, drehte weg statt durchzufahren
         consider_footprint: true        # echtes Rechteck pruefen (braucht lokale inflation >= 0.67 m)
         collision_cost: 1000000.0
         near_goal_distance: 1.0
@@ -160,7 +162,7 @@ local_costmap:
           obstacle_min_range: 0.0
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
-        cost_scaling_factor: 3.0
+        cost_scaling_factor: 10.0       # steiler Saum: enge Stellen billiger (3.0 -> blieb stehen)
         inflation_radius: 0.80          # lokal kleiner als global, sonst bremst RPP im ganzen Gang
       always_send_full_costmap: False   # nur Aenderungen senden
 
