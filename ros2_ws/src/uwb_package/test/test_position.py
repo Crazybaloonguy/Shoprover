@@ -139,7 +139,7 @@ class TestHeight(unittest.TestCase):
         self.assertLess(sum(err_fit), 0.8 * sum(err_lin))
 
 
-ROVER = [(0.52, 0.255), (0.52, -0.255), (-0.52, 0.18)]    # anchor_positions x, y of the launch file
+ROVER = [(0.52, -0.255), (0.52, 0.255), (-0.52, -0.18)]    # anchor_positions x, y of the launch file
 
 
 class TestResidual(unittest.TestCase):
@@ -171,6 +171,7 @@ class TestResidual(unittest.TestCase):
         d = [0.6813 + 0.104, 0.7391 + 0.061, 1.9979 - 0.113]
         x, y = node.get_coordinates(d)
         self.assertAlmostEqual(x, 1.30, delta=0.03)
+        # tag on the middle line: mirroring the layout (all y negated) mirrors the result
         self.assertAlmostEqual(y, 0.0, delta=0.03)
 
 
