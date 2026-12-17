@@ -2,6 +2,8 @@
 
 Diese Anleitung beschreibt detailliert die Einrichtung, den Build-Prozess und das Flashen aller Software- und Firmware-Komponenten des Shoprovers. Sie richtet sich an Nachfolgegruppen und alle, die das System nachbauen oder weiterentwickeln möchten.
 
+> Stand: 17.12.2026 (Code-Stand `bca1d33`). Die Details zum UWB-Paket stehen in [`ros2_ws/src/uwb_package/README.md`](../ros2_ws/src/uwb_package/README.md), die zum Tag in [`UWB/Driver/pico_pi/README.md`](../UWB/Driver/pico_pi/README.md).
+
 ---
 
 ## Inhaltsverzeichnis
@@ -16,12 +18,12 @@ Diese Anleitung beschreibt detailliert die Einrichtung, den Build-Prozess und da
    - [Verdrahtung für die UART-Steuerung](#26-verdrahtung-für-die-uart-steuerung)
 3. [Raspberry Pi & ROS 2 Workspace (`ros2_ws`)](#3-raspberry-pi--ros-2-workspace-ros2_ws)
    - [Voraussetzungen & Systempakete](#31-voraussetzungen--systempakete)
-   - [Workspace bauen (`colcon build`)](#32-workspace-bauen-colcon-build)
+   - [Workspace bauen (`install.sh` / `colcon build`)](#32-workspace-bauen-installsh--colcon-build)
    - [ROS 2 Packages im Überblick](#33-ros-2-packages-im-überblick)
-   - [Knoten und Launch-Dateien ausführen](#34-knoten-und-launch-dateien-ausführen)
+   - [Starten (`start.sh` und UWB)](#34-starten-startsh-und-uwb)
 4. [UWB-Tracking-System (Qorvo DWM3000EVB)](#4-uwb-tracking-system-qorvo-dwm3000evb)
    - [Tag-Seite: Raspberry Pi Pico 2 W](#41-tag-seite-raspberry-pi-pico-2-w)
-   - [Rover-Seite: Raspberry Pi 4 Receiver](#42-rover-seite-raspberry-pi-4-receiver)
+   - [Rover-Seite: Raspberry Pi 4 mit 3 Ankern](#42-rover-seite-raspberry-pi-4-mit-3-ankern)
 5. [Inbetriebnahme-Checkliste (Bring-Up Guide)](#5-inbetriebnahme-checkliste-bring-up-guide)
 6. [Troubleshooting & FAQ](#6-troubleshooting--faq)
 
@@ -36,7 +38,7 @@ flowchart TD
     subgraph Rover ["Shoprover (Fahrzeug)"]
         subgraph RPi ["Raspberry Pi 4 (Ubuntu 24.04 + ROS 2 Jazzy)"]
             LIDAR_NODE["rplidar_ros"]
-            UWB_DRV["UWB SPI-Treiber / node (DWM3000)"]
+            UWB_NODE["uwb_package: uwb_node<br/>(+ Ranging-Prozess, SPI)"]
             TELEOP["joy_node + teleop_twist_joy"]
 
             subgraph HB_CTRL ["hoverboard_ros2_control"]
@@ -44,14 +46,16 @@ flowchart TD
                 R2C["ros2_control_node + diff_drive_controller"]
             end
 
-            SLAM["slam_toolbox (online_async)"]
+            LOC["map_server + AMCL<br/>(Karte map/semcon.yaml)"]
 
-            subgraph NAV2 ["Nav2 (nav2_bringup: navigation_launch.py)"]
+            subgraph NAV2 ["Nav2 (controller_package/launch/nav2.launch.py)"]
+                BT["bt_navigator (follow_tag.xml)"]
                 PLANNER["planner_server + global_costmap"]
-                CONTROLLER["controller_server (MPPI) + local_costmap"]
+                CONTROLLER["controller_server (Regulated Pure Pursuit) + local_costmap"]
                 SMOOTH["velocity_smoother + collision_monitor"]
-                PLANNER --> CONTROLLER --> SMOOTH
+                BT --> PLANNER --> CONTROLLER --> SMOOTH
             end
+            FOLLOW["Following Server<br/>(optional, follow_mode)"]
         end
 
         subgraph Mainboard ["Hoverboard Mainboard (STM32F103)"]
@@ -61,48 +65,54 @@ flowchart TD
         end
 
         LIDAR_HW["RPLIDAR (USB)"] --> LIDAR_NODE
-        UWB_REC["3x UWB-Receiver (SPI)"] --> UWB_DRV
+        UWB_REC["3x UWB-Anker (SPI)"] --> UWB_NODE
         PS4["PS4-Controller"] --> TELEOP
 
-        LIDAR_NODE -- "/scan" --> SLAM
+        LIDAR_NODE -- "/scan" --> LOC
         LIDAR_NODE -- "/scan" --> NAV2
-        R2C -- "TF odom → base_link" --> SLAM
-        RSP -- "TF base_link → laser" --> SLAM
-        SLAM -- "/map + TF map → odom" --> NAV2
-        R2C -- "/hoverboard_base_controller/odom" --> NAV2
+        R2C -- "TF odom → base_link" --> LOC
+        RSP -- "TF base_link → laser" --> LOC
+        LOC -- "/map + TF map → odom" --> NAV2
+        R2C -- "/hoverboard_base_controller/odom" --> UWB_NODE
 
-        UWB_DRV -. "Personenposition als Ziel (geplant)" .-> NAV2
+        UWB_NODE -- "NavigateToPose + /goal_update<br/>(Ziel vor der Person)" --> BT
+        UWB_NODE -. "/uwb/tag_pose" .-> FOLLOW
+        FOLLOW -. "cmd_vel_nav" .-> SMOOTH
         SMOOTH -- "/cmd_vel (TwistStamped)" --> R2C
         TELEOP -- "/cmd_vel (TwistStamped)" --> R2C
 
-        R2C -- "UART (115200 Baud)" --> FOC
+        R2C -- "UART /dev/ttyS0 (115200 Baud)" --> FOC
         FOC --> M1
         FOC --> M2
     end
 
     subgraph PC ["Laptop / PC"]
-        RVIZ["RViz (2D Goal Pose)"]
+        RVIZ["RViz (2D Pose Estimate)"]
     end
 
-    RVIZ -. "/goal_pose (WLAN)" .-> NAV2
-    SLAM -. "/map" .-> RVIZ
+    RVIZ -. "/initialpose (WLAN)" .-> LOC
+    LOC -. "/map" .-> RVIZ
 
     subgraph Person ["Person (Getragener UWB-Tag)"]
         PICO["Raspberry Pi Pico 2 W (MicroPython)"]
-        UWB_TAG["1x UWB-Transmitter (DWM3000EVB)"]
+        UWB_TAG["1x UWB-Tag (DWM3000EVB)"]
         PICO --> UWB_TAG
     end
 
-    UWB_TAG -. "UWB Funk (ToF)" .-> UWB_REC
+    UWB_TAG -. "UWB Funk (DS-TWR)" .-> UWB_REC
 
 ```
+
+Die Karte wird einmalig mit `slam_toolbox` (`config/mapper_params_online_async.yaml`) aufgenommen; im Betrieb lokalisiert AMCL den Rover darin. In `config/` liegen außerdem Versuchskonfigurationen mit dem MPPI-Controller (`nav2_mppi.yaml`) und dem SmacPlannerLattice (`nav2_lattice.yaml`).
 
 | Komponente | Verzeichnis im Repository | Ziel-Hardware | Funktion |
 |---|---|---|---|
 | **Hoverboard-Firmware** | [`hoverboard-firmware-hack-FOC/`](../hoverboard-firmware-hack-FOC/) | STM32F103 Mainboard | Field-Oriented Control (FOC) Motorsteuerung, UART-Empfang |
-| **ROS 2 Workspace** | [`ros2_ws/`](../ros2_ws/) | Raspberry Pi 4 | Zentrale Logik, Hinderniserkennung (LiDAR), Motorsteuerung |
-| **UWB Pi-Treiber** | [`UWB/Driver/raspberry_pi/`](../UWB/Driver/raspberry_pi/) | Raspberry Pi 4 | SPI-Ansteuerung der 3 UWB-Receiver am Rover |
-| **UWB Pico-Treiber** | [`UWB/Driver/pico_pi/`](../UWB/Driver/pico_pi/) | Raspberry Pi Pico 2 W | Ansteuerung des UWB-Tags der zu folgenden Person |
+| **ROS 2 Workspace** | [`ros2_ws/`](../ros2_ws/) | Raspberry Pi 4 | LiDAR, Lokalisierung, Navigation, Antrieb, UWB |
+| **Hoverboard-Treiber (Submodul)** | [`ros2_ws/src/hoverboard_ros2_control/`](https://github.com/mkraft3/hoverboard_ros2_control) | Raspberry Pi 4 | ros2_control-Hardware-Interface, URDF, Bringup |
+| **UWB-Anker** | [`ros2_ws/src/uwb_package/`](../ros2_ws/src/uwb_package/) | Raspberry Pi 4 | SPI-Ansteuerung der 3 UWB-Anker, Positionsberechnung, Ziele für Nav2 |
+| **UWB Pico-Treiber** | [`UWB/Driver/pico_pi/`](../UWB/Driver/pico_pi/) | Raspberry Pi Pico 2 W | UWB-Tag der zu folgenden Person |
+| Konfiguration & Karten | [`config/`](../config/), [`map/`](../map/) | Raspberry Pi 4 | Nav2-, SLAM- und Joystick-Parameter, Karten |
 
 ---
 
@@ -132,16 +142,21 @@ Folgende Konfigurationen wurden für den Shoprover in der Firmware vorgenommen:
 
 3. **Regelungsmodus (FOC)**:
    - `CTRL_TYP_SEL = FOC_CTRL` (Field Oriented Control aktiv).
-   - `CTRL_MOD_REQ = VLT_MODE` (Spannungsmodus für schnelles Ansprechverhalten).
-   - Maximaler Phasenstrom: `I_MOT_MAX = 15` A.
+   - `CTRL_MOD_REQ = SPD_MODE` (Drehzahlregelung; bis 07.12.2026 `VLT_MODE`).
+   - Maximaler Phasenstrom: `I_MOT_MAX = 15` A, maximale Drehzahl `N_MOT_MAX = 1000` rpm.
 
-4. **Serielles Datenprotokoll (`hover_serial.py`)**:
+4. **Timeouts**:
+   - `SERIAL_TIMEOUT = 160` (≈ 0,8 s): Bleiben gültige UART-Befehle aus, schaltet die Firmware die Motoren ab. Diese Sicherheitsfunktion ist aktiv.
+   - `INACTIVITY_TIMEOUT = 0`: Das automatische Abschalten nach 8 Minuten Stillstand ist deaktiviert (in `Src/main.c` per `#if INACTIVITY_TIMEOUT > 0` abgesichert), damit der Rover beim Warten nicht ausgeht.
+
+5. **Serielles Datenprotokoll**:
    - Startframe: `0xABCD` (2 Bytes, Little-Endian: `0xCD 0xAB`).
    - Befehlspaket (8 Bytes):
      - `Start Frame`: `0xABCD` (uint16)
      - `Steer`: Lenkung von `-1000` (voll links) bis `+1000` (voll rechts) (int16)
      - `Speed`: Geschwindigkeit von `-1000` (voll rückwärts) bis `+1000` (voll vorwärts) (int16)
-     - `Checksum`: XOR-Prüfsumme über die vorangegangenen 6 Bytes (uint16)
+     - `Checksum`: `Start ^ Steer ^ Speed` (XOR der drei 16-Bit-Werte, uint16)
+   - Im Betrieb spricht das C++-Hardware-Interface `hoverboard_hardware_interface` (Submodul `hoverboard_ros2_control`) dieses Protokoll. Die Python-Bibliothek [`motor_package/libs/hover_serial.py`](../ros2_ws/src/motor_package/libs/hover_serial.py) implementiert es ebenfalls und eignet sich für einfache Tests.
 
 ### 2.3 Hardware & Flashing-Werkzeuge
 
@@ -225,6 +240,8 @@ Das Hoverboard wird über das 4-polige Kabel der **linken Sensorplatine** (USART
 | **Pin 3 (Grün/Gelb)** | USART2 TX | RX (z. B. Pi GPIO15 / USB-UART RX) | Hoverboard Telemetrie-Ausgang (3,3V) |
 | **Pin 4 (Blau/Weiß)** | USART2 RX | TX (z. B. Pi GPIO14 / USB-UART TX) | Hoverboard Steuerungs-Eingang (3,3V) |
 
+Die serielle Schnittstelle, die ros2_control öffnet, steht im URDF des Submoduls: `hoverboard_demo_description/urdf/ros2_control.xacro`, Parameter `device` (Standard `/dev/ttyS0` = GPIO14/15) und `baud_rate` (`115200`). Bei einem USB-UART-Adapter dort z. B. `/dev/ttyUSB0` eintragen und neu bauen.
+
 > [!WARNING] Spannungspegel
 > - **USART2 (Kabel linke Seite)**: Arbeitet mit 3,3V-Logikpegel (nicht 5V-tolerant) und ist direkt mit den GPIOs des Raspberry Pi kompatibel.
 > - Der 12V/15V-Pin des Sensorkabels darf nicht mit dem Raspberry Pi oder Mikrocontrollern verbunden werden.
@@ -235,7 +252,7 @@ Das Hoverboard wird über das 4-polige Kabel der **linken Sensorplatine** (USART
 
 ### 3.1 Voraussetzungen & Systempakete
 
-Auf dem Raspberry Pi 4 wird **Ubuntu 24.04.5 LTS** und **ROS 2 Jazzy Jalisco** verwendet.
+Auf dem Raspberry Pi 4 wird **Ubuntu 24.04.5 LTS** und **ROS 2 Jazzy Jalisco** verwendet (Installation: [docs/RaspberryPi.md](RaspberryPi.md)).
 
 1. **Systempakete und ROS 2 Build-Tools installieren**:
    ```bash
@@ -248,6 +265,7 @@ Auf dem Raspberry Pi 4 wird **Ubuntu 24.04.5 LTS** und **ROS 2 Jazzy Jalisco** v
        python3-lgpio \
        git build-essential
    ```
+   Nav2, SLAM Toolbox und xacro installiert `install.sh` (siehe 3.2).
 
 2. **Benutzerrechte für serielle Schnittstellen vergeben**:
    ```bash
@@ -263,21 +281,29 @@ Auf dem Raspberry Pi 4 wird **Ubuntu 24.04.5 LTS** und **ROS 2 Jazzy Jalisco** v
    ```
    *Erstellt den dauerhaften Gerätenamen `/dev/rplidar` mit passenden Leserechten.*
 
-### 3.2 Workspace bauen (`colcon build`)
+4. **Für die UWB-Anker**: SPI, GPIO-Rechte und Echtzeitpriorität einrichten, siehe [4.2](#42-rover-seite-raspberry-pi-4-mit-3-ankern).
 
-Navigieren Sie in den Workspace-Ordner und bauen Sie alle Packages:
+### 3.2 Workspace bauen (`install.sh` / `colcon build`)
+
+Das Repository enthält das Submodul `hoverboard_ros2_control`, deshalb mit `--recursive` klonen:
 
 ```bash
-cd ~/Shoprover/ros2_ws
+git clone --recursive https://github.com/Crazybaloonguy/Shoprover.git ~/Shoprover
+cd ~/Shoprover
+./install.sh            # ROS-Distro wird automatisch erkannt
+# oder: ./install.sh jazzy
+```
 
-# Abhängigkeiten automatisch prüfen und auflösen:
-rosdep update
+`install.sh` aktualisiert die Submodule, installiert `ros-dev-tools`, `navigation2`, `nav2-bringup`, `slam-toolbox` und `xacro`, initialisiert `rosdep`, installiert alle Abhängigkeiten der Pakete und baut den Workspace mit `colcon build --symlink-install`.
+
+Manuell (z. B. nach Änderungen an einem Paket):
+
+```bash
+cd ~/Shoprover
+git submodule update --init --recursive   # nach jedem git pull
+cd ros2_ws
 rosdep install --from-paths src --ignore-src -r -y
-
-# Workspace kompilieren (symlink-install spart Speicherplatz und Zeit bei Python-Änderungen):
 colcon build --symlink-install
-
-# Umgebung einbinden (muss in jedem neuen Terminal ausgeführt werden):
 source install/setup.bash
 ```
 
@@ -290,42 +316,66 @@ source install/setup.bash
 
 ### 3.3 ROS 2 Packages im Überblick
 
-- **[`motor_package`](../ros2_ws/src/motor_package/)**:
-  - `libs/hover_serial.py`: Low-Level-Treiberklasse für das serielle Hoverboard-Protokoll (Frame `0xABCD`, Checksum-Berechnung, Senden/Empfangen von Geschwindigkeits- und Lenkbefehlen).
-  - `motor_package/motor_node.py`: ROS 2 Node zur Motoransteuerung.
+- **[`hoverboard_ros2_control`](https://github.com/mkraft3/hoverboard_ros2_control)** (Git-Submodul):
+  - `hoverboard_hardware_interface`: ros2_control-Hardware-Interface, spricht das serielle Protokoll der Firmware.
+  - `hoverboard_demo_description`: URDF/Xacro des Rovers (inkl. LiDAR-Link `laser`), RViz-Konfigurationen.
+  - `hoverboard_demo_bringup`: `hoverboard.launch.py` startet `ros2_control_node` mit `diff_drive_controller` (`/hoverboard_base_controller`), `robot_state_publisher`, `joy_node` und `teleop_twist_joy` (PS4-Controller). Parameter: `config/hoverboard_controllers.yaml` (Radabstand, Radradius, `cmd_vel_timeout`).
+- **[`uwb_package`](../ros2_ws/src/uwb_package/)**:
+  - `uwb_node`: initialisiert die 3 DW3000-Anker, Handshake mit dem Tag, Positionsberechnung (Hampel-Filter, Least Squares, Kalman-Filter) und Ziele für Nav2 (`NavigateToPose` mit `behavior_trees/follow_tag.xml`, `/goal_update`) bzw. den Following Server (`/uwb/tag_pose`).
+  - `launch/uwb.launch.py`: Ankeradressen, -positionen und -offsets, `follow_mode` (`navigate`, `following`, `hybrid`).
+  - Ausführlich: [uwb_package/README.md](../ros2_ws/src/uwb_package/README.md).
 - **[`controller_package`](../ros2_ws/src/controller_package/)**:
-  - `controller_package/controller_node.py`: Zentrale Koordinations-Node. Abonniert `/scan` (LiDAR) zur Hinderniserkennung (Abstand < 0,5 m im 60°-Frontbereich) sowie `/uwb` zur Personenlokalisierung.
+  - `launch/nav2.launch.py`: startet nur die benötigten Nav2-Server (map_server, AMCL, controller, planner, behavior, bt_navigator, velocity_smoother, collision_monitor), standardmäßig in einem Container. Parameter `params_file` und `map` sind Pflicht.
+  - `controller_node.py`: früher Prototyp der Hinderniserkennung (Abstand < 0,5 m im 60°-Frontbereich), wird im Betrieb nicht gestartet.
 - **[`rplidar_ros`](../ros2_ws/src/rplidar_ros/)**:
   - ROS 2 Treiber für den RPLIDAR-Sensor (Standard-Topic: `/scan`).
+- **[`motor_package`](../ros2_ws/src/motor_package/)** (Prototyp, durch `hoverboard_ros2_control` ersetzt):
+  - `libs/hover_serial.py`: Python-Klasse für das serielle Hoverboard-Protokoll, nützlich für Tests ohne ROS.
 
-### 3.4 Knoten und Launch-Dateien ausführen
+### 3.4 Starten (`start.sh` und UWB)
 
-#### 1. LiDAR-Node starten
+#### 1. Antrieb, LiDAR und Navigation
 ```bash
 # Terminal 1:
-source ~/Shoprover/ros2_ws/install/setup.bash
-ros2 launch rplidar_ros rplidar.launch.py
+cd ~/Shoprover
+./start.sh
 ```
+`start.sh` startet nacheinander:
+1. `ros2 launch rplidar_ros rplidar.launch.py`
+2. `ros2 launch hoverboard_demo_bringup hoverboard.launch.py`
+3. `ros2 launch controller_package nav2.launch.py params_file:=config/nav2_amcl_new.yaml map:=map/semcon.yaml`
 
-#### 2. Controller-Node starten
+Mit `Strg+C` werden alle Launches gemeinsam beendet. Danach am Laptop in RViz mit **2D Pose Estimate** die Startpose setzen.
+
+#### 2. Personenverfolgung
+Zuerst den Tag (Pico) einschalten, dann:
 ```bash
 # Terminal 2:
 source ~/Shoprover/ros2_ws/install/setup.bash
-ros2 run controller_package controller_node
+ros2 launch uwb_package uwb.launch.py                      # Nav2 NavigateToPose
+# oder: ros2 launch uwb_package uwb.launch.py follow_mode:=hybrid
+# Distanzen und Position jeder Runde: ... log_level:=debug
 ```
 
-#### 3. Motor-Node starten
+#### Nur fahren (ohne Navigation)
 ```bash
-# Terminal 3:
-source ~/Shoprover/ros2_ws/install/setup.bash
-ros2 run motor_package motor_node
+ros2 launch hoverboard_demo_bringup hoverboard.launch.py   # Fahren mit dem PS4-Controller
 ```
+
+#### Neue Karte aufnehmen
+```bash
+ros2 launch rplidar_ros rplidar.launch.py
+ros2 launch hoverboard_demo_bringup hoverboard.launch.py
+ros2 launch slam_toolbox online_async_launch.py use_sim_time:=false \
+    slam_params_file:=$HOME/Shoprover/config/mapper_params_online_async.yaml
+```
+Mit dem Controller durch den Raum fahren und die Karte (z. B. über das SLAM-Toolbox-Panel in RViz) unter `map/` speichern. In `start.sh` den Pfad bei `map:=` anpassen.
 
 ---
 
 ## 4. UWB-Tracking-System (Qorvo DWM3000EVB)
 
-Zur Verfolgung der Person kommt Ultra-Wideband (UWB) mit **Qorvo DWM3000EVB** Modulen zum Einsatz.
+Zur Verfolgung der Person kommt Ultra-Wideband (UWB) mit **Qorvo DWM3000EVB** Modulen zum Einsatz: 1 Tag bei der Person, 3 Anker am Rover. Der Tag misst reihum per Double-Sided Two-Way Ranging den Abstand zu jedem Anker.
 
 ### 4.1 Tag-Seite: Raspberry Pi Pico 2 W
 
@@ -346,32 +396,43 @@ Die Person trägt den mobilen Tag bestehend aus einem **Raspberry Pi Pico 2 W** 
 | 3V3 | Pin 36 | 3V3 OUT |
 | GND | Pin 23 | GND |
 | RSTn | Pin 12 | GP9 (bei Flexypin) oder GP7 (Pin 10 bei ArduPico) |
+| IRQ (optional) | Pin 4 | GP2 |
+
+Das verwendete Board in `dw_platform/port.py` einstellen (`BOARD = "flexypin"` oder `"ardupico"`).
 
 > [!IMPORTANT]
 > **Jumper J1 auf dem DWM3000EVB auf „Up“** stecken, damit das Modul mit den 3,3 V des Pico versorgt wird.
 
-#### 3. Treiber auf den Pico übertragen
+#### 3. Treiber und Tag-Programm auf den Pico übertragen
 Die folgenden Ordner und Dateien aus [`UWB/Driver/pico_pi/`](../UWB/Driver/pico_pi/) müssen über Thonny (Ansicht -> Dateien) in das Stammverzeichnis `/` des Pico kopiert werden:
 - `decadriver/`
+- `dw_platform/` (hieß früher `platform/`; ein alter `platform/`-Ordner auf dem Pico kann gelöscht werden)
 - `shared_data/`
-- `platform/`
 - `config_options.py`
+- `commmunication_utils.py`
+- `handshake.py`
+- `ranging.py`
+- `main.py` (das Tag-Programm, startet beim Einstecken automatisch)
 
-#### 4. Tag-Beispiel ausführen
-In Thonny `examples/ex_06a_ss_twr_initiator/main.py` oder `examples/ex_01a_simple_tx/main.py` öffnen und mit **F5** ausführen.
+Nach Änderungen am Treiber die geänderten Dateien erneut hochladen.
+
+#### 4. Tag starten
+Pico einstecken (oder `main.py` in Thonny mit **F5** starten). Der Tag wartet, bis sich 3 Anker registriert haben, und misst danach reihum. **Den Tag immer vor den Ankern starten.**
+
+Testbeispiele ohne Anker (in Thonny öffnen und mit **F5** starten): `examples/ex_00a_read_dev_id/main.py`, `ex_01a_simple_tx`, `ex_02a_simple_rx`, `ex_05a_ds_twr_initiator`, `ex_05b_ds_twr_responder`. Details: [UWB/Driver/pico_pi/README.md](../UWB/Driver/pico_pi/README.md).
 
 ---
 
-### 4.2 Rover-Seite: Raspberry Pi 4 Receiver
+### 4.2 Rover-Seite: Raspberry Pi 4 mit 3 Ankern
 
-Am Rover messen 3 UWB-Receiver per Laufzeitmessung (ToF) die Distanz zum getragenen Tag.
+Am Rover messen 3 UWB-Anker per Laufzeitmessung (ToF) die Distanz zum getragenen Tag. Sie werden vom ROS-Paket [`uwb_package`](../ros2_ws/src/uwb_package/) direkt über SPI angesteuert.
 
 #### 1. SPI ohne Kernel-Chip-Select aktivieren
-In `/boot/firmware/config.txt` am Dateiende ergänzen:
+Der Treiber steuert die Chip-Select-Leitungen selbst (GPIO8, GPIO7, GPIO16). In `/boot/firmware/config.txt` die Zeile `dtparam=spi=on` auskommentieren und am Dateiende ergänzen:
 ```text
 dtoverlay=spi0-0cs
 ```
-*(Falls `/dev/spidev0.0` nach dem Reboot fehlt, `dtparam=spi=on` davor setzen).*
+*(Falls `/dev/spidev0.0` nach dem Reboot fehlt, `dtparam=spi=on` wieder einkommentieren und `dtoverlay=spi0-0cs` darunter stehen lassen).*
 
 Reboot durchführen:
 ```bash
@@ -380,31 +441,50 @@ sudo reboot
 
 Prüfen, ob SPI aktiv ist:
 ```bash
-ls -l /dev/spidev0.0          # muss vorhanden sein
-gpioinfo | grep '"GPIO8"'      # muss als frei ("unused") angezeigt werden
+ls -l /dev/spidev0.0                           # muss vorhanden sein
+gpioinfo | grep '"GPIO8"\|"GPIO7"\|"GPIO16"'   # alle drei müssen "unused" zeigen
 ```
 
-#### 2. Verdrahtung DWM3000EVB an Raspberry Pi 4
-| DWM3000EVB Pin | Raspberry Pi 4 Header Pin | GPIO |
-|---|---|---|
-| SPI CLK | Pin 23 | GPIO11 |
-| SPI MISO | Pin 21 | GPIO9 |
-| SPI MOSI | Pin 19 | GPIO10 |
-| SPI CSn | Pin 24 | GPIO8 |
-| 3V3 | Pin 1 | 3.3V |
-| GND | Pin 6 | GND |
-| RSTn | Pin 22 | GPIO25 |
-
-#### 3. Testprogramm starten
+#### 2. Rechte und Echtzeitpriorität
 ```bash
-cd ~/Shoprover/UWB/Driver/raspberry_pi
+ls -l /dev/spidev0.0 /dev/gpiochip0            # Gruppe ablesen, z. B. spi / gpio / dialout
+sudo usermod -aG <gruppe> $USER                # für jede Gruppe
 
-# Geräte-ID abfragen (sollte 0xdeca0302 liefern):
-python3 run.py ex_00a_reading_dev_id
-
-# Empfangstest:
-python3 run.py ex_02a_simple_rx
+# Echtzeitpriorität für den Ranging-Prozess (Antwort an den Tag nach ca. 15 ms):
+sudo groupadd -f realtime
+sudo usermod -aG realtime $USER
+echo '@realtime - rtprio 99' | sudo tee /etc/security/limits.d/realtime.conf
+# neu anmelden, dann prüfen:
+ulimit -r                                      # muss 99 zeigen
 ```
+
+#### 3. Verdrahtung der 3 DWM3000EVB am Raspberry Pi 4
+Alle Module hängen am selben SPI-Bus und am selben RSTn, jedes hat sein eigenes CSn und IRQ:
+
+| DWM3000EVB Pin | Raspberry Pi 4 |
+|---|---|
+| SPI CLK | GPIO11 (Pin 23), alle Module |
+| SPI MISO | GPIO9 (Pin 21), alle Module |
+| SPI MOSI | GPIO10 (Pin 19), alle Module |
+| SPI CSn | Modul 0: GPIO8 (Pin 24), Modul 1: GPIO7 (Pin 26), Modul 2: GPIO16 (Pin 36) |
+| IRQ | Modul 0: GPIO5 (Pin 29), Modul 1: GPIO6 (Pin 31), Modul 2: GPIO13 (Pin 33) |
+| 3V3 | 3V3 (Pin 1 oder 17), alle Module |
+| GND | GND (z. B. Pin 6), alle Module |
+| RSTn | GPIO25 (Pin 22), alle Module |
+| WAKEUP | nicht anschließen |
+
+**Jumper J1 auf jedem EVB auf „Up“.** Ohne angeschlossene IRQ-Leitungen empfängt der Node nichts. Andere Verkabelung: `PINS` in `uwb_package/driver/dw_platform/port.py` anpassen.
+
+Einbauposition der Anker (relativ zu `base_link`): `anchor_positions` in [`uwb.launch.py`](../ros2_ws/src/uwb_package/launch/uwb.launch.py). Nach einem Umbau Positionen neu messen und `anchor_offsets` neu kalibrieren (siehe uwb_package README).
+
+#### 4. Testprogramme (ohne ROS)
+Nach `colcon build` und `source install/setup.bash`:
+```bash
+python3 -m uwb_package.examples.ex_02a_simple_rx            # Empfangstest, Gegenseite sendet
+python3 -m uwb_package.examples.ex_01a_simple_tx            # Sendetest, Gegenseite empfängt
+python3 -m uwb_package.examples.ex_05b_ds_twr_responder     # Entfernungsmessung, Gegenseite: Initiator
+```
+Liefert die Initialisierung `DEV_ID ... instead of 0xDECA0302`, antwortet das Modul nicht (Stromversorgung/J1, MISO, CSn prüfen).
 
 ---
 
@@ -418,21 +498,28 @@ Folgen Sie dieser Checkliste bei der ersten Inbetriebnahme des Gesamtfahrzeugs:
   - Keine Rauch- oder Hitzeentwicklung am STM32 oder an den MOSFETs.
 - [ ] **3. Serielle Verbindung prüfen**:
   - Masseverbindung (GND) zwischen Pi und Hoverboard vorhanden.
-  - Mit einem kurzen Python-Testskript über `Hoverboard_serial` (`hover_serial.py`) kleine Geschwindigkeitswerte (`speed = 50`) senden.
-  - Beide Räder müssen sich synchron und ruhig vorwärts drehen.
+  - `ros2 launch hoverboard_demo_bringup hoverboard.launch.py` starten und mit dem PS4-Controller vorsichtig Gas geben.
+  - Alternativ ohne ROS mit `hover_serial.py` kleine Werte (`speed = 50`) senden.
+  - Beide Räder müssen sich synchron und ruhig in die richtige Richtung drehen.
 - [ ] **4. Notaus-Verhalten testen**:
   - Während die Räder drehen, das UART-Kabel abziehen.
-  - Die Motoren müssen nach ca. 0,8 Sekunden (Timeout) stoppen und der Controller muss in den sicheren Zustand wechseln.
+  - Die Motoren müssen nach ca. 0,8 Sekunden (`SERIAL_TIMEOUT`) stoppen.
+  - Kommen keine `/cmd_vel`-Befehle mehr, setzt der `diff_drive_controller` die Geschwindigkeit nach 0,5 s (`cmd_vel_timeout`) auf null.
 - [ ] **5. LiDAR-Sensor prüfen**:
   - `ros2 launch rplidar_ros rplidar.launch.py` starten.
   - In einem zweiten Terminal: `ros2 topic echo /scan`.
   - Hand vor den Sensor halten und Distanzänderung verifizieren.
-- [ ] **6. UWB-Tracking testen**:
+- [ ] **6. Lokalisierung prüfen**:
+  - `./start.sh` starten, in RViz die Startpose setzen.
+  - Rover von Hand bzw. per Controller bewegen: Die Pose in RViz muss der Karte folgen.
+- [ ] **7. UWB-Tracking testen**:
   - Tag (Pico) einschalten.
-  - Receiver auf dem Pi starten und Distanzmessungen ausgeben lassen.
-- [ ] **7. Gesamtsystem auf dem Boden testen**:
+  - `ros2 launch uwb_package uwb.launch.py log_level:=debug` starten.
+  - `ros2 topic echo /uwb/status` muss `ready` zeigen, im Log müssen Distanzen erscheinen (etwa 10 Runden/s).
+- [ ] **8. Gesamtsystem auf dem Boden testen**:
   - Not-Aus-Schalter stets griffbereit halten!
-  - Geschwindigkeitsbegrenzung in der Software auf niedrigen Wert setzen (z. B. max. 200 von 1000).
+  - Mit dem Tag langsam vor dem Rover hergehen; der Rover muss mit ca. 1,6–1,7 m Abstand folgen und vor Hindernissen bremsen.
+  - Höchstgeschwindigkeit in der Nav2-Konfiguration niedrig halten (aktuell 0,5 m/s).
 
 ---
 
@@ -446,21 +533,30 @@ Folgen Sie dieser Checkliste bei der ersten Inbetriebnahme des Gesamtfahrzeugs:
   - Führen Sie `make unlock` mit OpenOCD durch oder setzen Sie den ROP mit dem STM32CubeProgrammer zurück.
 
 ### Problem 2: Motoren reagieren nicht auf serielle Befehle
-- **Mögliche Ursache**: Vertauschte TX/RX-Leitungen, falsche Baudrate oder falscher Start-Frame.
+- **Mögliche Ursache**: Vertauschte TX/RX-Leitungen, falsche Baudrate, falsches serielles Gerät oder falscher Start-Frame.
 - **Lösung**:
   - TX des Pi muss an RX des Hoverboards, RX des Pi an TX des Hoverboards.
-  - Baudrate in Python muss exakt `115200` sein.
-  - Start-Frame in `hover_serial.py` prüfen (`0xABCD`).
+  - Baudrate muss exakt `115200` sein.
+  - `device` in `ros2_control.xacro` prüfen (`/dev/ttyS0` für die GPIO-UART, `/dev/ttyUSB0` für einen USB-Adapter).
+  - Start-Frame `0xABCD` prüfen.
   - Prüfen, ob der Benutzer in der Gruppe `dialout` ist (`sudo usermod -a -G dialout $USER`).
 
 ### Problem 3: Das Hoverboard piept kontinuierlich
 - **Mögliche Ursache**: Timeout wegen fehlender UART-Befehle oder Unterspannungsschutz der Batterie.
 - **Lösung**:
   - Akkuspannung mit dem Multimeter messen.
-  - Bei aktiver `VARIANT_USART` erwartet das Board alle paar Millisekunden neue Befehle. Senden Sie kontinuierlich Steuerpakete (z. B. mit 20–50 Hz).
+  - Bei aktiver `VARIANT_USART` erwartet das Board laufend neue Befehle. Läuft `hoverboard.launch.py`, sendet ros2_control sie automatisch.
 
-### Problem 4: `Permission denied: '/dev/ttyUSB0'` oder `'/dev/spidev0.0'`
+### Problem 4: `Permission denied: '/dev/ttyS0'`, `'/dev/ttyUSB0'` oder `'/dev/spidev0.0'`
 - **Lösung**:
   - Dialout-Gruppe: `sudo usermod -a -G dialout $USER`
-  - Temporär für Tests: `sudo chmod 666 /dev/ttyUSB0` bzw. `/dev/spidev0.0`
-  - Bei SPI: Sicherstellen, dass `python3-spidev` und `python3-lgpio` installiert sind.
+  - Temporär für Tests: `sudo chmod 666 /dev/ttyS0` bzw. `/dev/spidev0.0`
+  - Bei SPI: Sicherstellen, dass `python3-spidev` und `python3-lgpio` installiert sind und der Benutzer Zugriff auf `/dev/gpiochip0` hat.
+
+### Problem 5: UWB-Node findet einen Anker nicht oder bekommt keine Distanzen
+- **Lösung**:
+  - Tag zuerst starten, dann `uwb.launch.py`.
+  - Alle drei IRQ-Leitungen angeschlossen? Ohne IRQ empfängt der Node nichts.
+  - Nur ein Modul angeschlossen: `anchor_addresses: [1]` im Launch-File setzen und den Tag auf einen Anker einstellen.
+  - Warnung `no real-time priority`: Echtzeitpriorität einrichten (siehe 4.2, Schritt 2).
+  - `no transform base_link -> map`: Startpose in RViz setzen.
