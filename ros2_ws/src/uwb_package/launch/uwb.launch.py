@@ -10,6 +10,9 @@ follow_mode following / hybrid also starts Nav2's Following Server
 (opennav_following, config/following.yaml) with its own lifecycle manager;
 Nav2 itself (start.sh) must run. Its cmd_vel goes into the same chain as the
 controller's: cmd_vel_nav -> velocity_smoother -> collision_monitor -> cmd_vel.
+
+If ~/Shoprover/config/rover_params.yaml exists (or the file in $SHOPROVER_ROVER_PARAMS),
+its uwb_node block overrides the values below (written by the web page, settings).
 """
 
 import os
@@ -20,6 +23,11 @@ from launch.actions import DeclareLaunchArgument
 from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node
+
+
+# overrides from the web page (config_server), see the docstring
+ROVER_PARAMS = os.environ.get('SHOPROVER_ROVER_PARAMS',
+                              os.path.expanduser('~/Shoprover/config/rover_params.yaml'))
 
 
 def generate_launch_description():
@@ -127,6 +135,6 @@ def generate_launch_description():
                 # pose of the vehicle in odom straight from the odometry
                 # (no TF listener in follow_mode following); '' = TF only
                 'odom_topic': '/hoverboard_base_controller/odom',
-            }],
+            }] + ([ROVER_PARAMS] if os.path.isfile(ROVER_PARAMS) else []),
         ),
     ])

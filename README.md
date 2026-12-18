@@ -20,6 +20,7 @@ Der Roboter folgt autonom der ihm zugewiesenen Person, transportiert Einkäufe u
 - [`hoverboard-firmware-hack-FOC/`](hoverboard-firmware-hack-FOC/): Hoverboard-Firmware basierend auf [EFeru/hoverboard-firmware-hack-FOC](https://github.com/EFeru/hoverboard-firmware-hack-FOC). Konfiguriert für serielle Steuerung via UART (`VARIANT_USART`, 115200 Baud).
 - [`ros2_ws/`](ros2_ws/): ROS 2 Workspace mit `controller_package`, `motor_package` und `rplidar_ros`.
 - [`UWB/`](UWB/): Treiber und Testprogramme für Qorvo DWM3000 UWB-Module (Raspberry Pi & Pi Pico).
+- [`DockerDemoRover/`](DockerDemoRover/): 3D-Web-Leitstand in Docker (live ansehen und steuern, mit Simulation ohne Hardware).
 
 Detaillierte Anweisungen zum Flashen der Firmware, Kompilieren des ROS 2 Workspaces und zur Verkabelung sind in [docs/Build.md](docs/Build.md) dokumentiert.
 

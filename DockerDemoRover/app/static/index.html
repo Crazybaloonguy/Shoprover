@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <title>Shoprover – Leitstand</title>
+  <link rel="stylesheet" href="style.css">
+  <script type="importmap">
+    { "imports": { "three": "./vendor/three.module.min.js", "three/addons/": "./vendor/" } }
+  </script>
+</head>
+<body>
+  <canvas id="scene"></canvas>
+  <div id="loading" class="loading"><div class="spinner"></div><span>Warte auf Daten vom Rover …</span></div>
+
+  <!-- top bar -->
+  <header class="topbar glass">
+    <div class="brand">
+      <div class="logo">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="20" r="1.6"/><circle cx="18" cy="20" r="1.6"/><path d="M2 3h3l2.6 11.4a1 1 0 0 0 1 .8h9.6a1 1 0 0 0 1-.8L21 7H6"/></svg>
+      </div>
+      <div>
+        <h1>Shoprover</h1>
+        <p>Leitstand</p>
+      </div>
+    </div>
+    <div class="badges">
+      <span id="b-sim" class="badge">–</span>
+      <span id="b-mode" class="badge">Modus –</span>
+      <span id="b-conn" class="badge bad"><i class="dot"></i><span>keine Verbindung</span></span>
+    </div>
+    <button id="btn-settings" class="gear" title="Einstellungen des Rovers">
+      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
+      Einstellungen
+    </button>
+    <button id="btn-stop" class="estop" title="Alles anhalten (Leertaste)">
+      <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+      STOPP
+    </button>
+  </header>
+
+  <!-- left: control -->
+  <aside class="panel left glass">
+    <section>
+      <h2>Modus</h2>
+      <div class="modes" id="modes">
+        <button data-mode="idle"><span class="ico">⏸</span><b>Stopp</b><small>steht</small></button>
+        <button data-mode="manual"><span class="ico">🕹</span><b>Manuell</b><small>Joystick</small></button>
+        <button data-mode="uwb"><span class="ico">📡</span><b>UWB folgen</b><small>Person</small></button>
+        <button data-mode="loop"><span class="ico">🔁</span><b>Loop</b><small>Checkpoints</small></button>
+      </div>
+      <div class="row uwb-opts" id="uwb-opts">
+        <label for="follow-mode">Folge-Art</label>
+        <select id="follow-mode">
+          <option value="navigate">Navigate (Nav2-Planer)</option>
+          <option value="hybrid">Hybrid (Following + Planer)</option>
+          <option value="following">Following Server</option>
+        </select>
+      </div>
+      <p class="detail" id="mode-detail">–</p>
+    </section>
+
+    <section>
+      <div class="h2row">
+        <h2>Checkpoints</h2>
+        <span id="loop-dirty" class="pill warn hidden">nicht gesendet</span>
+      </div>
+      <ol class="points" id="points"></ol>
+      <p class="empty" id="points-empty">Noch keine Punkte. „Punkte setzen“ wählen und auf den Boden klicken.</p>
+      <div class="btns">
+        <button id="tool-points" class="tool" data-tool="points">＋ Punkte setzen</button>
+        <button id="btn-clear" class="ghost">Alle löschen</button>
+      </div>
+      <div class="btns">
+        <button id="btn-save" class="primary" disabled>An Rover senden</button>
+        <button id="btn-revert" class="ghost" disabled>Verwerfen</button>
+      </div>
+      <div class="btns">
+        <button id="btn-loop" class="accent">▶ Loop starten</button>
+      </div>
+      <p class="detail" id="loop-status">–</p>
+    </section>
+
+    <section>
+      <h2>Werkzeuge</h2>
+      <div class="btns">
+        <button class="tool" data-tool="goal">⚑ Ziel anfahren</button>
+        <button class="tool" data-tool="pose">⌖ Startpose</button>
+      </div>
+      <p class="detail small">Auf den Boden klicken und in Fahrtrichtung ziehen.</p>
+    </section>
+  </aside>
+
+  <!-- right: telemetry -->
+  <aside class="panel right glass">
+    <section>
+      <h2>Telemetrie</h2>
+      <div class="gauge">
+        <div class="gauge-val"><span id="t-speed">0.00</span><small>m/s</small></div>
+        <div class="bar"><i id="t-speed-bar"></i></div>
+      </div>
+      <dl class="kv">
+        <dt>Drehrate</dt><dd id="t-turn">–</dd>
+        <dt>Position</dt><dd id="t-pos">–</dd>
+        <dt>Abstand Person</dt><dd id="t-dist">–</dd>
+        <dt>Navigation</dt><dd id="t-nav">–</dd>
+        <dt>Restweg</dt><dd id="t-plan">–</dd>
+        <dt>UWB</dt><dd id="t-uwb" class="small">–</dd>
+      </dl>
+    </section>
+    <section>
+      <h2>Ebenen</h2>
+      <div class="chips" id="layers">
+        <label><input type="checkbox" data-layer="walls" checked><span>Wände</span></label>
+        <label><input type="checkbox" data-layer="scan" checked><span class="c-scan">LiDAR</span></label>
+        <label><input type="checkbox" data-layer="costmap"><span class="c-cost">Costmap</span></label>
+        <label><input type="checkbox" data-layer="plan" checked><span class="c-plan">Pfad</span></label>
+        <label><input type="checkbox" data-layer="local" checked><span class="c-local">Fahrbewegung</span></label>
+        <label><input type="checkbox" data-layer="trail" checked><span class="c-trail">Spur</span></label>
+        <label><input type="checkbox" data-layer="person" checked><span class="c-person">Person</span></label>
+        <label><input type="checkbox" data-layer="loop" checked><span class="c-loop">Checkpoints</span></label>
+      </div>
+    </section>
+    <section>
+      <details>
+        <summary>Datenquellen</summary>
+        <ul class="topics" id="topics"></ul>
+      </details>
+    </section>
+  </aside>
+
+  <!-- camera -->
+  <div class="camera glass" id="camera">
+    <button data-cam="follow" class="on" title="Kamera folgt dem Rover">Verfolgen</button>
+    <button data-cam="top" title="Draufsicht auf die Karte">Draufsicht</button>
+    <button data-cam="free" title="Frei bewegen">Frei</button>
+  </div>
+
+  <!-- joystick -->
+  <div class="joy-wrap glass hidden" id="joy-wrap">
+    <div class="joy" id="joy"><div class="knob" id="knob"></div></div>
+    <p>Ziehen oder <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd></p>
+  </div>
+
+  <!-- settings -->
+  <div class="modal hidden" id="settings">
+    <div class="sheet glass" role="dialog" aria-label="Einstellungen">
+      <div class="sheet-head">
+        <h2>Einstellungen</h2>
+        <div class="tabs" id="cfg-tabs">
+          <button data-tab="nav2" class="on">Fahren</button>
+          <button data-tab="uwb">UWB folgen</button>
+          <button data-tab="loop">Loop</button>
+          <button data-tab="files">Dateien</button>
+        </div>
+        <button class="close" id="cfg-close" title="Schließen (Esc)">✕</button>
+      </div>
+      <div class="sheet-body">
+        <div id="cfg-offline" class="notice hidden">
+          Der <b>config_server</b> auf dem Rover antwortet nicht. Läuft <code>start.sh</code> auf dem Pi
+          (mit <code>CONTROL=1</code>) und die Zenoh-Bridge?
+        </div>
+        <div id="cfg-params">
+          <p class="detail" id="cfg-note"></p>
+          <div class="params" id="cfg-list"></div>
+          <label class="check"><input type="checkbox" id="cfg-save" checked>
+            <span>Auch in die Datei auf dem Pi schreiben (bleibt nach Neustart)</span></label>
+          <div class="btns" id="cfg-uwb-restart-row">
+            <button id="cfg-uwb-restart" class="accent">UWB folgen neu starten (übernimmt die Werte)</button>
+          </div>
+        </div>
+        <div id="cfg-files" class="hidden">
+          <div class="row">
+            <select id="cfg-file"></select>
+            <span class="pill" id="cfg-file-state"></span>
+          </div>
+          <textarea id="cfg-editor" spellcheck="false" wrap="off"></textarea>
+          <div class="btns">
+            <button id="cfg-file-save" class="primary" disabled>Auf dem Pi speichern</button>
+            <button id="cfg-file-revert" class="ghost" disabled>Verwerfen</button>
+          </div>
+          <p class="detail small">Wird geprüft (gültiges YAML) und auf dem Pi gespeichert, die alte Fassung als <code>.bak</code>.
+            Wirkt beim nächsten Start von <code>start.sh</code> (Nav2) bzw. des Modus.</p>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="hint glass" id="hint"></div>
+  <div class="toast" id="toast"></div>
+  <a class="link2d" href="/2d/" title="Ältere 2D-Ansicht">2D</a>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,23 @@
+# Demo ohne Rover: simulierter Supermarkt im selben Container.
+# Läuft überall, auch unter Docker Desktop (Windows/macOS).
+# Web-Seite: http://localhost:8080
+services:
+  web:
+    build: .
+    image: shoprover-web-demo
+    container_name: shoprover-web-demo-sim
+    ports:
+      - "${WEB_PORT:-8080}:8080"
+    environment:
+      ROS_DOMAIN_ID: "42"          # eigene Domain: stört keinen echten Rover im Netz
+      ROS_AUTOMATIC_DISCOVERY_RANGE: LOCALHOST
+      SIM: "1"
+      FOOTPRINT: "1.02x0.62"
+      SIM_INITIAL_MODE: uwb        # Startmodus der Simulation: idle, manual, uwb oder loop
+    volumes:
+      # Webseite direkt aus dem Ordner: Änderungen an app/static wirken nach F5 ohne Neubau
+      - ./app/static:/app/static:ro
+      # Einstellungen: config_server und config-Ordner aus dem Repo (nur gelesen, die
+      # Simulation arbeitet auf einer Kopie in /tmp/config)
+      - ../ros2_ws/src/controller_package/controller_package/config_server.py:/shoprover/config_server.py:ro
+      - ../config:/shoprover/config:ro

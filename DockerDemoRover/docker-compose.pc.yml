@@ -1,0 +1,24 @@
+# Leitstand auf dem PC (Windows, macOS oder Linux), der Rover liefert nur die Daten.
+# Auf dem Pi läuft dafür die Zenoh-Bridge (start.sh, WEB=remote, Standard).
+#
+#   PowerShell:  $env:ROVER_HOST="192.168.0.42"; docker compose -f docker-compose.pc.yml up -d --build
+#   Linux/macOS: ROVER_HOST=192.168.0.42 docker compose -f docker-compose.pc.yml up -d --build
+#   oder ROVER_HOST=... in eine Datei .env in diesem Ordner schreiben
+#
+# Web-Seite: http://localhost:8080 (oder http://<IP des PCs>:8080 vom Tablet)
+services:
+  web:
+    build: .
+    image: shoprover-web-demo
+    container_name: shoprover-web-pc
+    ports:
+      - "${WEB_PORT:-8080}:8080"
+    restart: unless-stopped
+    environment:
+      ROVER_HOST: ${ROVER_HOST:?ROVER_HOST setzen (IP oder Name des Raspberry Pi)}
+      ROVER_PORT: ${ROVER_PORT:-7447}
+      # ROS 2 nur innerhalb des Containers (Bridge <-> web_bridge), der Weg zum Rover ist Zenoh/TCP
+      ROS_DOMAIN_ID: "0"
+      ROS_AUTOMATIC_DISCOVERY_RANGE: LOCALHOST
+      SIM: "0"
+      FOOTPRINT: "1.02x0.62"

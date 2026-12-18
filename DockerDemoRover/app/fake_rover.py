@@ -1,0 +1,798 @@
+#!/usr/bin/env python3
+"""
+Simulated Shoprover for the web demo (no hardware needed).
+
+A person with a UWB tag walks through a small supermarket (shelves, a cart,
+another shopper). The rover has the same modes as the real one with
+controller_package mode_manager + loop_node, and publishes the same topics:
+
+  /map, /global_costmap/costmap      nav_msgs/OccupancyGrid (latched)
+  /scan                              sensor_msgs/LaserScan (ray cast)
+  /hoverboard_base_controller/odom   nav_msgs/Odometry
+  /tf, /tf_static                    map -> odom -> base_link -> laser
+  /plan, /local_plan                 nav_msgs/Path
+  /goal_update                       geometry_msgs/PoseStamped (uwb: 1 m before the tag)
+  /uwb/tag_pose                      geometry_msgs/PoseStamped (odom, with noise)
+  /uwb/status                        std_msgs/String (latched)
+  /navigate_to_pose/_action/status   action_msgs/GoalStatusArray
+  /rover/mode                        std_msgs/String JSON (latched), like mode_manager
+  /loop/checkpoints, /loop/checkpoints_json, /loop/current, /loop/status   like loop_node
+
+and listens on:
+
+  /rover/set_mode        idle | manual | loop | uwb[:follow_mode]
+  /cmd_vel_nav           geometry_msgs/TwistStamped (mode manual)
+  /loop/command          start | stop | restart
+  /loop/set_checkpoints  JSON list of checkpoints
+  /goal_pose             drive there once (like Nav2's goal_pose)
+  /initialpose           put the rover there
+
+Instead of Nav2 a small A* on a 0.1 m grid plans the way and a pure pursuit
+follows it, with the same speed limits as the real configuration.
+"""
+
+import array
+import heapq
+import json
+import math
+import os
+import random
+from collections import deque
+
+import rclpy
+from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
+from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+import tf2_ros
+
+from action_msgs.msg import GoalStatus, GoalStatusArray
+from geometry_msgs.msg import Pose, PoseArray, PoseStamped, PoseWithCovarianceStamped
+from geometry_msgs.msg import TransformStamped, TwistStamped
+from nav_msgs.msg import OccupancyGrid, Odometry
+from nav_msgs.msg import Path as PathMsg
+from sensor_msgs.msg import LaserScan
+from std_msgs.msg import String
+
+RES = 0.05
+ORIGIN = (-2.0, -2.0)
+SIZE = (22.0, 15.0)                                  # m
+INTERIOR = (-1.0, -0.5, 19.5, 12.0)                   # xmin, ymin, xmax, ymax
+WALL = 0.15
+SHELVES = [(3.0, 2.4, 15.0, 3.1), (3.0, 5.5, 15.0, 6.2), (3.0, 8.6, 15.0, 9.3),
+           (17.8, 2.0, 19.5, 9.0)]                    # rectangles x0, y0, x1, y1
+ROUTE = [(0.0, 1.0), (17.0, 1.0), (17.0, 4.3), (0.0, 4.3), (0.0, 7.4),
+         (17.0, 7.4), (17.0, 10.6), (0.0, 10.6)]      # closed loop through the aisles
+PAUSES = {2: 4.0, 4: 3.0, 6: 4.0}                     # waypoint index -> seconds standing
+DYNAMIC = [(10.0, 11.55, 0.30), (6.0, 5.0, 0.20)]     # cart, other shopper: x, y, radius
+CHECKPOINTS = [('Eingang', 0.5, 1.0), ('Obst', 16.5, 1.2), ('Kühlregal', 16.5, 7.4),
+               ('Kasse', 1.0, 10.6)]                  # default loop of the simulation
+PERSON_SPEED = 0.45
+FOLLOW_DISTANCE = 1.6                                 # m to the person (like follow_tag.xml)
+GOAL_OFFSET = 1.0
+STOP_DISTANCE = 1.85
+MAX_SPEED = 0.5
+MAX_TURN = 0.8
+ACCEL, DECEL, TURN_ACCEL = 0.5, 0.8, 1.2
+LASER = (0.35, 0.0)                                   # laser position in base_link
+LASER_RANGE = 10.0
+INSCRIBED = 0.33
+INFLATION = 0.7
+BODY = [(x, y) for x in (-0.5, 0.0, 0.5) for y in (-0.31, 0.31)] + [(0.5, 0.0), (-0.5, 0.0)]
+CMD_TIMEOUT = 0.5
+
+LATCHED = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                     durability=DurabilityPolicy.TRANSIENT_LOCAL)
+
+
+def quat(yaw):
+    return 0.0, 0.0, math.sin(yaw / 2.0), math.cos(yaw / 2.0)
+
+
+def yaw_of(q):
+    return math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+
+
+def angle_diff(a, b):
+    return (a - b + math.pi) % (2.0 * math.pi) - math.pi
+
+
+def ramp(value, target, up, down):
+    if abs(target) > abs(value) and target * value >= 0.0:
+        step = up
+    else:
+        step = down
+    return value + max(-step, min(step, target - value))
+
+
+class Grid:
+    def __init__(self):
+        self.w = int(SIZE[0] / RES)
+        self.h = int(SIZE[1] / RES)
+        self.occ = bytearray(self.w * self.h)         # 1 = occupied (static)
+        self.data = array.array('b', [-1]) * (self.w * self.h)
+        x0, y0, x1, y1 = INTERIOR
+        for j in range(self.h):
+            for i in range(self.w):
+                x, y = self.center(i, j)
+                inside = x0 <= x <= x1 and y0 <= y <= y1
+                wall = (x0 - WALL <= x <= x1 + WALL and y0 - WALL <= y <= y1 + WALL) and not inside
+                shelf = any(a <= x <= c and b <= y <= d for a, b, c, d in SHELVES)
+                if wall or shelf:
+                    self.occ[j * self.w + i] = 1
+                    self.data[j * self.w + i] = 100
+                elif inside:
+                    self.data[j * self.w + i] = 0
+        self.static_cost = self.inflate()
+
+    def center(self, i, j):
+        return ORIGIN[0] + (i + 0.5) * RES, ORIGIN[1] + (j + 0.5) * RES
+
+    def cell(self, x, y):
+        i, j = int((x - ORIGIN[0]) / RES), int((y - ORIGIN[1]) / RES)
+        return (i, j) if 0 <= i < self.w and 0 <= j < self.h else None
+
+    def occupied(self, x, y):
+        c = self.cell(x, y)
+        return c is None or self.occ[c[1] * self.w + c[0]] == 1
+
+    @staticmethod
+    def cost(d):
+        if d <= 0.0:
+            return 100
+        if d <= INSCRIBED:
+            return 99
+        if d > INFLATION:
+            return 0
+        return max(1, int(98 * math.exp(-4.0 * (d - INSCRIBED))))
+
+    def inflate(self):
+        """Breadth-first distance from occupied cells, up to INFLATION."""
+        dist = [math.inf] * (self.w * self.h)
+        queue = deque()
+        for k, v in enumerate(self.occ):
+            if v:
+                dist[k] = 0.0
+                queue.append(k)
+        limit = INFLATION / RES
+        steps = [(1, 0, 1.0), (-1, 0, 1.0), (0, 1, 1.0), (0, -1, 1.0),
+                 (1, 1, 1.414), (1, -1, 1.414), (-1, 1, 1.414), (-1, -1, 1.414)]
+        while queue:
+            k = queue.popleft()
+            i, j = k % self.w, k // self.w
+            for di, dj, dd in steps:
+                ni, nj = i + di, j + dj
+                if 0 <= ni < self.w and 0 <= nj < self.h:
+                    nk = nj * self.w + ni
+                    nd = dist[k] + dd
+                    if nd < dist[nk] and nd <= limit:
+                        dist[nk] = nd
+                        queue.append(nk)
+        cost = array.array('b', [0]) * (self.w * self.h)
+        for k, d in enumerate(dist):
+            cost[k] = -1 if self.data[k] == -1 else self.cost(d * RES)
+        return cost
+
+    def costmap(self, circles):
+        cost = array.array('b', self.static_cost)
+        for cx, cy, r in circles:
+            reach = r + INFLATION
+            c0, c1 = self.cell(cx - reach, cy - reach), self.cell(cx + reach, cy + reach)
+            if c0 is None or c1 is None:
+                continue
+            for j in range(c0[1], c1[1] + 1):
+                for i in range(c0[0], c1[0] + 1):
+                    x, y = self.center(i, j)
+                    k = j * self.w + i
+                    cost[k] = max(cost[k], self.cost(math.hypot(x - cx, y - cy) - r))
+        return cost
+
+
+class Planner:
+    """A* on a coarse grid (0.1 m) over the inflated static costmap."""
+
+    STEPS = [(1, 0, 1.0), (-1, 0, 1.0), (0, 1, 1.0), (0, -1, 1.0),
+             (1, 1, 1.414), (1, -1, 1.414), (-1, 1, 1.414), (-1, -1, 1.414)]
+
+    def __init__(self, grid, factor=2):
+        self.f, self.res = factor, RES * factor
+        self.w, self.h = grid.w // factor, grid.h // factor
+        self.cost = bytearray(self.w * self.h)
+        for j in range(self.h):
+            for i in range(self.w):
+                worst = 0
+                for dj in range(factor):
+                    for di in range(factor):
+                        c = grid.static_cost[(j * factor + dj) * grid.w + i * factor + di]
+                        worst = max(worst, 100 if c < 0 else c)
+                self.cost[j * self.w + i] = worst
+
+    def cell(self, x, y):
+        i, j = int((x - ORIGIN[0]) / self.res), int((y - ORIGIN[1]) / self.res)
+        return min(max(i, 0), self.w - 1), min(max(j, 0), self.h - 1)
+
+    def center(self, i, j):
+        return ORIGIN[0] + (i + 0.5) * self.res, ORIGIN[1] + (j + 0.5) * self.res
+
+    def blocked_cells(self, circles):
+        cells = set()
+        for cx, cy, r in circles:
+            reach = r + INSCRIBED
+            n = int(reach / self.res) + 1
+            ci, cj = self.cell(cx, cy)
+            for dj in range(-n, n + 1):
+                for di in range(-n, n + 1):
+                    x, y = self.center(ci + di, cj + dj)
+                    if math.hypot(x - cx, y - cy) <= reach:
+                        cells.add((ci + di, cj + dj))
+        return cells
+
+    def free(self, i, j, blocked):
+        return 0 <= i < self.w and 0 <= j < self.h and self.cost[j * self.w + i] < 99 \
+            and (i, j) not in blocked
+
+    def plan(self, start, goal, circles=()):
+        blocked = self.blocked_cells(circles)
+        s, g = self.cell(*start), self.cell(*goal)
+        if not self.free(*g, blocked):                # nearest free cell within 1 m
+            best = None
+            for dj in range(-10, 11):
+                for di in range(-10, 11):
+                    if self.free(g[0] + di, g[1] + dj, blocked):
+                        d = di * di + dj * dj
+                        if best is None or d < best[0]:
+                            best = (d, (g[0] + di, g[1] + dj))
+            if best is None:
+                return None
+            g = best[1]
+        came, cost_so_far = {s: None}, {s: 0.0}
+        heap = [(0.0, s)]
+        while heap:
+            _, cur = heapq.heappop(heap)
+            if cur == g:
+                break
+            ci, cj = cur
+            for di, dj, dd in self.STEPS:
+                n = (ci + di, cj + dj)
+                if not self.free(*n, blocked) and n != g:
+                    continue
+                new = cost_so_far[cur] + dd * (1.0 + self.cost[n[1] * self.w + n[0]] / 25.0)
+                if new < cost_so_far.get(n, math.inf):
+                    cost_so_far[n] = new
+                    came[n] = cur
+                    heapq.heappush(heap, (new + math.hypot(n[0] - g[0], n[1] - g[1]), n))
+        if g not in came:
+            return None
+        cells, cur = [], g
+        while cur is not None:
+            cells.append(cur)
+            cur = came[cur]
+        cells.reverse()
+        pts = [self.center(i, j) for i, j in cells]
+        pts[0] = tuple(start)
+        # smooth a little: moving average keeps the corners off the shelves
+        smooth = list(pts)
+        for k in range(1, len(pts) - 1):
+            a, b, c = pts[max(k - 2, 0)], pts[k], pts[min(k + 2, len(pts) - 1)]
+            smooth[k] = ((a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0)
+        return smooth
+
+
+# Nodes with the parameters the settings page of the web demo changes (config_server).
+# Their names and values match config/nav2_amcl_new.yaml; the simulation drives with
+# desired_linear_vel and max_velocity, the others are only there to be changed.
+SIM_PARAM_NODES = {
+    ('controller_server', ''): {'FollowPath.desired_linear_vel': MAX_SPEED,
+                                'FollowPath.rotate_to_heading_angular_vel': MAX_TURN,
+                                'general_goal_checker.xy_goal_tolerance': 0.25,
+                                'general_goal_checker.yaw_goal_tolerance': 0.25},
+    ('velocity_smoother', ''): {'max_velocity': [MAX_SPEED, 0.0, MAX_TURN]},
+    ('global_costmap', 'global_costmap'): {'inflation_layer.inflation_radius': 0.7},
+    ('local_costmap', 'local_costmap'): {'inflation_layer.inflation_radius': 0.7},
+    ('collision_monitor', ''): {'FootprintApproach.time_before_collision': 1.0},
+}
+
+
+def param_nodes():
+    nodes = {}
+    for (name, ns), params in SIM_PARAM_NODES.items():
+        node = Node(name, namespace=ns)
+        for key, value in params.items():
+            node.declare_parameter(key, value)
+        nodes[name] = node
+    return nodes
+
+
+class FakeRover(Node):
+
+    def __init__(self):
+        super().__init__('shoprover_fake_rover')
+        self.params = {}      # param_nodes(), set by main()
+        self.grid = Grid()
+        self.planner = Planner(self.grid)
+        self.get_logger().info(f'supermarket {self.grid.w}x{self.grid.h} cells ready')
+
+        self.wp = 1                                  # next waypoint of the person
+        self.pause = 0.0
+        self.person = [3.0, ROUTE[0][1]]
+        self.pose = [0.6, 1.0, 0.0]
+        self.v, self.w = 0.0, 0.0
+
+        # navigation
+        self.path = None             # planned way [(x, y), ...]
+        self.target = None           # (x, y, yaw) or None
+        self.nav_state = None        # GoalStatus code of the last navigation
+        self.last_goal = None
+        self.last_plan = 0.0
+        self.cmd, self.cmd_time = (0.0, 0.0), -1.0
+
+        # mode (like controller_package mode_manager)
+        self.mode = os.environ.get('SIM_INITIAL_MODE', 'uwb')
+        self.follow_mode = 'navigate'
+        # loop (like controller_package loop_node)
+        self.loop_points = [{'name': n, 'x': x, 'y': y, 'yaw': None, 'wait': None}
+                            for n, x, y in CHECKPOINTS]
+        self.loop_wait = 2.0
+        self.loop_running = False
+        self.loop_index = 0
+        self.loop_hold = 0.0         # s still waiting at a checkpoint
+
+        self.pub = {
+            'map': self.create_publisher(OccupancyGrid, '/map', LATCHED),
+            'costmap': self.create_publisher(OccupancyGrid, '/global_costmap/costmap', LATCHED),
+            'scan': self.create_publisher(LaserScan, '/scan', 5),
+            'odom': self.create_publisher(Odometry, '/hoverboard_base_controller/odom', 10),
+            'plan': self.create_publisher(PathMsg, '/plan', 1),
+            'local_plan': self.create_publisher(PathMsg, '/local_plan', 1),
+            'goal': self.create_publisher(PoseStamped, '/goal_update', 1),
+            'tag': self.create_publisher(PoseStamped, '/uwb/tag_pose', 10),
+            'uwb_status': self.create_publisher(String, '/uwb/status', LATCHED),
+            'nav_status': self.create_publisher(GoalStatusArray,
+                                                '/navigate_to_pose/_action/status', 1),
+            'mode': self.create_publisher(String, '/rover/mode', LATCHED),
+            'loop_points': self.create_publisher(PoseArray, '/loop/checkpoints', LATCHED),
+            'loop_json': self.create_publisher(String, '/loop/checkpoints_json', LATCHED),
+            'loop_current': self.create_publisher(PoseStamped, '/loop/current', LATCHED),
+            'loop_status': self.create_publisher(String, '/loop/status', LATCHED),
+        }
+        self.create_subscription(String, '/rover/set_mode', self.on_set_mode, 10)
+        self.create_subscription(TwistStamped, '/cmd_vel_nav', self.on_cmd_vel, 10)
+        self.create_subscription(String, '/loop/command', self.on_loop_command, 10)
+        self.create_subscription(String, '/loop/set_checkpoints', self.on_set_checkpoints, 10)
+        self.create_subscription(PoseStamped, '/goal_pose', self.on_goal_pose, 10)
+        self.create_subscription(PoseWithCovarianceStamped, '/initialpose', self.on_initialpose, 10)
+
+        self.tf = tf2_ros.TransformBroadcaster(self)
+        self.static_tf = tf2_ros.StaticTransformBroadcaster(self)
+        self.static_tf.sendTransform([self.transform('map', 'odom', 0.0, 0.0, 0.0),
+                                      self.transform('base_link', 'laser', *LASER, 0.0)])
+        self.publish_map()
+        self.pub['uwb_status'].publish(String(
+            data='ready: anchors 0x0001, 0x0002, 0x0003 registered at tag 0x0100 (Simulation)'))
+        self.publish_loop()
+        self.loop_status('stopped, %d checkpoints loaded' % len(self.loop_points))
+        self.enter_mode(self.mode)
+
+        self.dt = 0.05
+        self.create_timer(self.dt, self.step)
+        self.create_timer(0.2, self.publish_scan)
+        self.create_timer(0.1, self.publish_tag)
+        self.create_timer(0.5, self.publish_paths)
+        self.create_timer(1.0, self.publish_costmap)
+
+    # --- helpers
+    def now(self):
+        return self.get_clock().now().to_msg()
+
+    def transform(self, parent, child, x, y, yaw):
+        t = TransformStamped()
+        t.header.stamp = self.now()
+        t.header.frame_id, t.child_frame_id = parent, child
+        t.transform.translation.x, t.transform.translation.y = x, y
+        (t.transform.rotation.x, t.transform.rotation.y,
+         t.transform.rotation.z, t.transform.rotation.w) = quat(yaw)
+        return t
+
+    def pose_stamped(self, frame, x, y, yaw):
+        p = PoseStamped()
+        p.header.stamp, p.header.frame_id = self.now(), frame
+        p.pose.position.x, p.pose.position.y = x, y
+        (p.pose.orientation.x, p.pose.orientation.y,
+         p.pose.orientation.z, p.pose.orientation.w) = quat(yaw)
+        return p
+
+    def grid_msg(self, data):
+        m = OccupancyGrid()
+        m.header.stamp, m.header.frame_id = self.now(), 'map'
+        m.info.resolution = RES
+        m.info.width, m.info.height = self.grid.w, self.grid.h
+        m.info.origin.position.x, m.info.origin.position.y = ORIGIN
+        m.info.origin.orientation.w = 1.0
+        m.data = data
+        return m
+
+    def circles(self):
+        """Dynamic obstacles: cart, other shopper and the legs of the person."""
+        return DYNAMIC + [(self.person[0], self.person[1], 0.2)]
+
+    def collides(self, x, y, yaw):
+        c, s = math.cos(yaw), math.sin(yaw)
+        for bx, by in BODY:
+            px, py = x + c * bx - s * by, y + s * bx + c * by
+            if self.grid.occupied(px, py):
+                return True
+            if any(math.hypot(px - cx, py - cy) < r + 0.05 for cx, cy, r in self.circles()):
+                return True
+        return False
+
+    # --- mode (like mode_manager)
+    def publish_mode(self, detail=''):
+        self.pub['mode'].publish(String(data=json.dumps({
+            'mode': self.mode, 'follow_mode': self.follow_mode, 'state': 'running',
+            'detail': detail or 'Simulation', 'since': self.get_clock().now().nanoseconds / 1e9})))
+
+    def on_set_mode(self, msg):
+        mode, _, follow = msg.data.strip().lower().partition(':')
+        if mode not in ('idle', 'manual', 'loop', 'uwb'):
+            self.get_logger().warn(f'unknown mode {msg.data}')
+            return
+        if follow:
+            self.follow_mode = follow
+        self.enter_mode(mode)
+
+    def enter_mode(self, mode):
+        self.get_logger().info(f'mode {self.mode} -> {mode}')
+        if self.mode == 'loop' and mode != 'loop':
+            self.loop_stop('stopped')
+        self.mode = mode
+        self.stop_navigation(GoalStatus.STATUS_CANCELED if self.target else None)
+        self.last_goal = None
+        if mode == 'loop':
+            self.loop_start()
+        self.publish_mode()
+
+    def on_cmd_vel(self, msg):
+        if self.mode == 'manual':
+            self.cmd = (msg.twist.linear.x, msg.twist.angular.z)
+            self.cmd_time = self.get_clock().now().nanoseconds / 1e9
+
+    def on_goal_pose(self, msg):
+        if self.mode in ('loop', 'uwb'):
+            self.enter_mode('idle')
+        p = msg.pose
+        self.navigate(p.position.x, p.position.y, yaw_of(p.orientation))
+
+    def on_initialpose(self, msg):
+        p = msg.pose.pose
+        self.pose = [p.position.x, p.position.y, yaw_of(p.orientation)]
+        self.v = self.w = 0.0
+        self.path = None
+        if self.target:
+            self.navigate(*self.target)
+
+    # --- loop (like loop_node)
+    def publish_loop(self):
+        arr = PoseArray()
+        arr.header.stamp, arr.header.frame_id = self.now(), 'map'
+        for i, p in enumerate(self.loop_points):
+            pose = Pose()
+            pose.position.x, pose.position.y = p['x'], p['y']
+            (pose.orientation.x, pose.orientation.y,
+             pose.orientation.z, pose.orientation.w) = quat(self.loop_yaw(i))
+            arr.poses.append(pose)
+        self.pub['loop_points'].publish(arr)
+        self.pub['loop_json'].publish(String(data=json.dumps({
+            'frame_id': 'map', 'wait': self.loop_wait, 'points': self.loop_points,
+            'running': self.loop_running, 'index': self.loop_index if self.loop_running else None,
+            'record': False, 'file': '(Simulation)'})))
+
+    def loop_status(self, text):
+        self.pub['loop_status'].publish(String(data=text))
+        self.publish_loop()
+
+    def loop_yaw(self, i):
+        p = self.loop_points[i]
+        if p.get('yaw') is not None:
+            return p['yaw']
+        n = self.loop_points[(i + 1) % len(self.loop_points)]
+        return math.atan2(n['y'] - p['y'], n['x'] - p['x'])
+
+    def loop_label(self, i):
+        return f'{i + 1}/{len(self.loop_points)} ({self.loop_points[i]["name"]})'
+
+    def loop_start(self):
+        if len(self.loop_points) < 2:
+            self.loop_running = False
+            self.loop_status(f'error: {len(self.loop_points)} checkpoint(s), at least 2 needed')
+            return
+        self.loop_running = True
+        self.loop_index = 0
+        self.loop_hold = 0.0
+        self.loop_send()
+
+    def loop_stop(self, text):
+        self.loop_running = False
+        self.stop_navigation(GoalStatus.STATUS_CANCELED)
+        self.loop_status(text)
+
+    def loop_send(self):
+        p = self.loop_points[self.loop_index]
+        yaw = self.loop_yaw(self.loop_index)
+        self.pub['loop_current'].publish(self.pose_stamped('map', p['x'], p['y'], yaw))
+        self.loop_status(f'driving to {self.loop_label(self.loop_index)}')
+        self.navigate(p['x'], p['y'], yaw)
+
+    def on_loop_command(self, msg):
+        command = msg.data.strip().lower()
+        if command in ('start', 'restart'):
+            if self.mode != 'loop':
+                self.enter_mode('loop')
+            elif command == 'restart' or not self.loop_running:
+                self.loop_start()
+        elif command == 'stop':
+            self.loop_stop('stopped')
+
+    def on_set_checkpoints(self, msg):
+        try:
+            data = json.loads(msg.data)
+            self.loop_points = [{'name': str(p.get('name') or f'P{i + 1}'),
+                                 'x': float(p['x']), 'y': float(p['y']),
+                                 'yaw': None if p.get('yaw') is None else float(p['yaw']),
+                                 'wait': None if p.get('wait') is None else float(p['wait'])}
+                                for i, p in enumerate(data.get('points') or [])]
+            if 'wait' in data:
+                self.loop_wait = float(data['wait'])
+        except (ValueError, KeyError, TypeError, AttributeError) as e:
+            self.get_logger().error(f'checkpoints ignored: {e}')
+            return
+        if self.loop_running:
+            self.loop_start()
+        else:
+            self.loop_status(f'stopped, {len(self.loop_points)} checkpoints saved')
+
+    # --- navigation (instead of Nav2)
+    def navigate(self, x, y, yaw):
+        self.target = (x, y, yaw)
+        self.path = self.planner.plan(self.pose[:2], (x, y), DYNAMIC)
+        self.last_plan = self.get_clock().now().nanoseconds / 1e9
+        self.nav_state = GoalStatus.STATUS_EXECUTING if self.path else GoalStatus.STATUS_ABORTED
+        if not self.path:
+            self.target = None
+
+    def stop_navigation(self, state):
+        self.target, self.path = None, None
+        if state is not None:
+            self.nav_state = state
+
+    def reached(self):
+        self.target, self.path = None, None
+        self.nav_state = GoalStatus.STATUS_SUCCEEDED
+        if self.mode == 'loop' and self.loop_running:
+            p = self.loop_points[self.loop_index]
+            wait = p['wait'] if p.get('wait') is not None else self.loop_wait
+            self.loop_hold = max(wait, 0.01)
+            self.loop_status(f'reached {self.loop_label(self.loop_index)}'
+                             + (f', waiting {wait:g} s' if wait else ''))
+
+    @staticmethod
+    def turn_rate(err):
+        """Turn rate that can still brake in time (no overshoot with TURN_ACCEL)."""
+        return math.copysign(min(MAX_TURN, 0.8 * math.sqrt(2.0 * TURN_ACCEL * abs(err))), err)
+
+    def follow_path(self, dt):
+        """Pure pursuit along self.path -> (v, w) wanted."""
+        x, y, yaw = self.pose
+        path = self.path
+        # drop passed points
+        while len(path) > 2 and math.dist(path[0], (x, y)) > math.dist(path[1], (x, y)) - 0.02:
+            path.pop(0)
+        end = path[-1]
+        remaining = math.dist((x, y), end)
+        if self.mode == 'uwb':
+            remaining = min(remaining, math.dist((x, y), self.person) - FOLLOW_DISTANCE)
+        if remaining < 0.15:
+            tyaw = self.target[2] if self.target else yaw
+            err = angle_diff(tyaw, yaw)
+            if self.mode == 'uwb' or abs(err) < 0.2:  # yaw_goal_tolerance
+                return None
+            return 0.0, self.turn_rate(err)
+        look = next((p for p in path if math.dist(p, (x, y)) > 0.6), end)
+        alpha = angle_diff(math.atan2(look[1] - y, look[0] - x), yaw)
+        if abs(alpha) > 0.9:                          # turn on the spot first
+            return 0.0, self.turn_rate(alpha)
+        v = min(self.speed(), 0.8 * remaining + 0.05) * max(0.3, math.cos(alpha))
+        w = 2.0 * v * math.sin(alpha) / 0.6
+        return v, max(-MAX_TURN, min(MAX_TURN, w))
+
+    def limit(self, index):
+        """max_velocity[index] of the velocity_smoother (settings page), else the default."""
+        node = self.params.get('velocity_smoother')
+        if node is None:
+            return MAX_SPEED if index == 0 else MAX_TURN
+        return float(node.get_parameter('max_velocity').value[index])
+
+    def speed(self):
+        node = self.params.get('controller_server')
+        v = float(node.get_parameter('FollowPath.desired_linear_vel').value) if node else MAX_SPEED
+        return min(v, self.limit(0))
+
+    # --- simulation
+    def step(self):
+        dt = self.dt
+        now = self.get_clock().now().nanoseconds / 1e9
+        # person walks the route, pausing at some waypoints
+        if self.pause > 0.0:
+            self.pause -= dt
+        else:
+            tx, ty = ROUTE[self.wp]
+            dx, dy = tx - self.person[0], ty - self.person[1]
+            d = math.hypot(dx, dy)
+            stepl = PERSON_SPEED * dt
+            if d <= stepl:
+                self.person = [tx, ty]
+                self.pause = PAUSES.get(self.wp, 0.0)
+                self.wp = (self.wp + 1) % len(ROUTE)
+            else:
+                self.person[0] += dx / d * stepl
+                self.person[1] += dy / d * stepl
+
+        # UWB: goal GOAL_OFFSET before the person, replanned like Nav2 (1 Hz)
+        if self.mode == 'uwb':
+            gap = math.dist(self.person, self.pose[:2])
+            if gap > STOP_DISTANCE and now - self.last_plan > 1.0:
+                a = math.atan2(self.pose[1] - self.person[1], self.pose[0] - self.person[0])
+                gx = self.person[0] + GOAL_OFFSET * math.cos(a)
+                gy = self.person[1] + GOAL_OFFSET * math.sin(a)
+                if self.last_goal is None or math.dist(self.last_goal, (gx, gy)) > 0.3 \
+                        or self.path is None:
+                    self.last_goal = (gx, gy)
+                    self.pub['goal'].publish(self.pose_stamped('map', gx, gy, a + math.pi))
+                    self.navigate(gx, gy, a + math.pi)
+                else:
+                    self.last_plan = now
+
+        # loop: wait at the checkpoint, then the next one
+        if self.mode == 'loop' and self.loop_running and self.loop_hold > 0.0:
+            self.loop_hold -= dt
+            if self.loop_hold <= 0.0:
+                self.loop_index = (self.loop_index + 1) % len(self.loop_points)
+                self.loop_send()
+
+        # wanted velocity
+        want = (0.0, 0.0)
+        if self.mode == 'manual' and now - self.cmd_time < CMD_TIMEOUT:
+            want = self.cmd
+        elif self.path:
+            cmd = self.follow_path(dt)
+            if cmd is None:
+                if self.mode != 'uwb':
+                    self.reached()
+                else:
+                    self.path = None
+            else:
+                want = cmd
+        self.v = ramp(self.v, max(-0.2, min(self.limit(0), want[0])), ACCEL * dt, DECEL * dt)
+        self.w = ramp(self.w, max(-self.limit(2), min(self.limit(2), want[1])), TURN_ACCEL * dt, TURN_ACCEL * dt)
+
+        x, y, yaw = self.pose
+        nyaw = yaw + self.w * dt
+        nx = x + self.v * math.cos(nyaw) * dt
+        ny = y + self.v * math.sin(nyaw) * dt
+        if self.collides(nx, ny, nyaw):               # collision monitor: stop
+            self.v = 0.0
+            if not self.collides(x, y, nyaw):
+                self.pose = [x, y, nyaw]
+        else:
+            self.pose = [nx, ny, nyaw]
+
+        stamp = self.now()
+        t = self.transform('odom', 'base_link', *self.pose)
+        t.header.stamp = stamp
+        self.tf.sendTransform(t)
+        odom = Odometry()
+        odom.header.stamp, odom.header.frame_id, odom.child_frame_id = stamp, 'odom', 'base_link'
+        odom.pose.pose = self.pose_stamped('odom', *self.pose).pose
+        odom.twist.twist.linear.x, odom.twist.twist.angular.z = self.v, self.w
+        self.pub['odom'].publish(odom)
+
+    def publish_map(self):
+        self.pub['map'].publish(self.grid_msg(self.grid.data))
+
+    def publish_costmap(self):
+        self.pub['costmap'].publish(self.grid_msg(self.grid.costmap(self.circles())))
+
+    def publish_scan(self):
+        x, y, yaw = self.pose
+        lx = x + math.cos(yaw) * LASER[0] - math.sin(yaw) * LASER[1]
+        ly = y + math.sin(yaw) * LASER[0] + math.cos(yaw) * LASER[1]
+        scan = LaserScan()
+        scan.header.stamp, scan.header.frame_id = self.now(), 'laser'
+        n = 240
+        scan.angle_min, scan.angle_increment = -math.pi, 2.0 * math.pi / n
+        scan.angle_max = scan.angle_min + (n - 1) * scan.angle_increment
+        scan.range_min, scan.range_max = 0.15, LASER_RANGE
+        scan.scan_time = 0.2
+        legs = [(self.person[0] + 0.12 * math.cos(a), self.person[1] + 0.12 * math.sin(a), 0.08)
+                for a in (yaw + math.pi / 2, yaw - math.pi / 2)]
+        circles = DYNAMIC + legs
+        ranges = []
+        for k in range(n):
+            a = yaw + scan.angle_min + k * scan.angle_increment
+            ca, sa = math.cos(a), math.sin(a)
+            best = LASER_RANGE
+            for cx, cy, r in circles:                # analytic ray/circle hit
+                fx, fy = lx - cx, ly - cy
+                b = fx * ca + fy * sa
+                c = fx * fx + fy * fy - r * r
+                disc = b * b - c
+                if disc >= 0.0:
+                    t = -b - math.sqrt(disc)
+                    if 0.0 < t < best:
+                        best = t
+            d = 0.1
+            while d < best:                          # march through the static grid
+                if self.grid.occupied(lx + ca * d, ly + sa * d):
+                    best = d
+                    break
+                d += RES
+            ranges.append(float('inf') if best >= LASER_RANGE
+                          else best + random.gauss(0.0, 0.01))
+        scan.ranges = ranges
+        self.pub['scan'].publish(scan)
+
+    def publish_tag(self):
+        x = self.person[0] + random.gauss(0.0, 0.04)
+        y = self.person[1] + random.gauss(0.0, 0.04)
+        yaw = math.atan2(y - self.pose[1], x - self.pose[0])
+        self.pub['tag'].publish(self.pose_stamped('odom', x, y, yaw))
+
+    def publish_paths(self):
+        plan = PathMsg()
+        plan.header.stamp, plan.header.frame_id = self.now(), 'map'
+        if self.path:
+            for p in [tuple(self.pose[:2])] + self.path:
+                plan.poses.append(self.pose_stamped('map', p[0], p[1], 0.0))
+        self.pub['plan'].publish(plan)
+
+        # local trajectory: roll the current velocity forward (like the controller)
+        local = PathMsg()
+        local.header.stamp, local.header.frame_id = self.now(), 'odom'
+        x, y, yaw = self.pose
+        v, w = self.v, self.w
+        if abs(v) > 0.02 or abs(w) > 0.05:
+            for _ in range(15):
+                local.poses.append(self.pose_stamped('odom', x, y, yaw))
+                x += v * math.cos(yaw) * 0.1
+                y += v * math.sin(yaw) * 0.1
+                yaw += w * 0.1
+        self.pub['local_plan'].publish(local)
+
+        status = GoalStatusArray()
+        if self.nav_state is not None:
+            goal = GoalStatus()
+            goal.status = self.nav_state
+            if self.mode == 'uwb':
+                goal.status = GoalStatus.STATUS_EXECUTING
+            status.status_list.append(goal)
+        self.pub['nav_status'].publish(status)
+
+
+def main():
+    rclpy.init()
+    params = param_nodes()
+    node = FakeRover()
+    node.params = params
+    executor = SingleThreadedExecutor()
+    for n in [node, *params.values()]:
+        executor.add_node(n)
+    try:
+        executor.spin()
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
+    finally:
+        for n in [node, *params.values()]:
+            n.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == '__main__':
+    main()

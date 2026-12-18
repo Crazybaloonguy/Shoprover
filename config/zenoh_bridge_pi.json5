@@ -1,0 +1,51 @@
+// zenoh-bridge-ros2dds auf dem Raspberry Pi (systemd-Dienst, eingerichtet von install.sh).
+//
+// Gibt nur die Topics weiter, die der Web-Leitstand braucht, über EINE TCP-Verbindung
+// (Port 7447). Der Leitstand-Container läuft auf dem PC (DockerDemoRover/docker-compose.pc.yml)
+// und verbindet sich hierher. So rechnet der Pi nichts für die Webseite.
+//
+// Nach Änderungen hier:  sudo systemctl restart zenoh-bridge-ros2dds
+// Von Hand:  zenoh-bridge-ros2dds -c ~/Shoprover/config/zenoh_bridge_pi.json5
+// Version muss zur Bridge im Container passen (ZENOH_VERSION im Dockerfile, 1.9.0).
+{
+  mode: "router",
+  listen: { endpoints: ["tcp/0.0.0.0:7447"] },
+  scouting: { multicast: { enabled: false } },
+
+  plugins: {
+    ros2dds: {
+      // Nur diese Schnittstellen werden geroutet (reguläre Ausdrücke), alles andere bleibt auf dem Pi.
+      allow: {
+        // Pi -> PC: was der Leitstand anzeigt
+        publishers: [
+          "/map", "/global_costmap/costmap", "/scan", "/tf", "/tf_static",
+          "/hoverboard_base_controller/odom",
+          "/plan", "/local_plan", "/received_global_plan",
+          "/goal_update", "/goal_pose",
+          "/uwb/tag_pose", "/uwb/status",
+          "/rover/mode",
+          "/loop/checkpoints", "/loop/checkpoints_json", "/loop/current", "/loop/status",
+          "/config/params", "/config/files", "/config/result",
+        ],
+        // PC -> Pi: Steuerbefehle aus dem Leitstand
+        subscribers: [
+          "/rover/set_mode", "/cmd_vel_nav",
+          "/loop/set_checkpoints", "/loop/command",
+          "/goal_pose", "/initialpose",
+          "/config/set", "/config/write",
+        ],
+        // Status + Abbrechen der Navigation (STOPP)
+        action_servers: ["/navigate_to_pose", "/follow_object"],
+        service_servers: [],
+        service_clients: [],
+        action_clients: [],
+      },
+      // Daten sparen: der Leitstand zeigt ohnehin nur 5x pro Sekunde an
+      pub_max_frequencies: [
+        "/scan=5",
+        "/global_costmap/costmap=0.5",
+        "/hoverboard_base_controller/odom=10",
+      ],
+    },
+  },
+}

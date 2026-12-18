@@ -1,0 +1,18 @@
+# Live-Betrieb: neben dem echten Rover (auf dem Raspberry Pi oder einem
+# Linux-Rechner im selben Netz). host-Netzwerk, damit ROS 2 (DDS) die
+# Topics des Rovers findet. Web-Seite: http://<rechner>:8080
+services:
+  web:
+    build: .
+    image: shoprover-web-demo
+    container_name: shoprover-web-demo
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      ROS_DOMAIN_ID: ${ROS_DOMAIN_ID:-0}
+      WEB_PORT: ${WEB_PORT:-8080}
+      SIM: "0"
+      # Footprint wie in config/nav2_*.yaml (Länge x Breite in m)
+      FOOTPRINT: "1.02x0.62"
+      # Topics bei Bedarf anpassen (Standardwerte siehe README):
+      # TOPIC_LOCAL_PLAN: /local_plan

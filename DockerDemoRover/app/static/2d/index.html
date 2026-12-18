@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Shoprover – Live-Ansicht</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span class="logo">🛒</span>
+      <div>
+        <h1>Shoprover</h1>
+        <p>Was der Rover sieht – und wohin er fahren will</p>
+      </div>
+    </div>
+    <div class="badges">
+      <span id="mode" class="badge">–</span>
+      <span id="conn" class="badge off">keine Verbindung</span>
+    </div>
+  </header>
+
+  <main>
+    <section class="view">
+      <canvas id="canvas"></canvas>
+      <div class="hint">Ziehen = verschieben · Mausrad = zoomen · Doppelklick = Rover zentrieren</div>
+      <div id="nomap" class="overlay">Warte auf Daten vom Rover …</div>
+    </section>
+
+    <aside>
+      <div class="card">
+        <h2>Status</h2>
+        <dl>
+          <dt>Geschwindigkeit</dt><dd id="speed">–</dd>
+          <dt>Drehrate</dt><dd id="turn">–</dd>
+          <dt>Abstand zur Person</dt><dd id="dist">–</dd>
+          <dt>Navigation</dt><dd id="nav">–</dd>
+          <dt>Restweg geplant</dt><dd id="planlen">–</dd>
+          <dt>UWB</dt><dd id="uwb" class="small">–</dd>
+          <dt>Loop</dt><dd id="loop" class="small">–</dd>
+        </dl>
+      </div>
+
+      <div class="card">
+        <h2>Ebenen</h2>
+        <label><input type="checkbox" data-layer="map" checked> Karte</label>
+        <label><input type="checkbox" data-layer="costmap"> Costmap (Hindernisse + Sicherheitszone)</label>
+        <label><input type="checkbox" data-layer="scan" checked><i class="sw scan"></i> LiDAR-Punkte</label>
+        <label><input type="checkbox" data-layer="loop" checked><i class="sw loop"></i> Loop-Checkpoints</label>
+        <label><input type="checkbox" data-layer="plan" checked><i class="sw plan"></i> Geplanter Weg</label>
+        <label><input type="checkbox" data-layer="local_plan" checked><i class="sw local"></i> Nächste Fahrbewegung</label>
+        <label><input type="checkbox" data-layer="goal" checked><i class="sw goal"></i> Ziel</label>
+        <label><input type="checkbox" data-layer="tag" checked><i class="sw tag"></i> Person (UWB-Tag)</label>
+        <label><input type="checkbox" data-layer="trail" checked><i class="sw trail"></i> Gefahrene Spur</label>
+        <label><input type="checkbox" id="follow" checked> Kamera folgt dem Rover</label>
+      </div>
+
+      <div class="card">
+        <h2>Datenquellen</h2>
+        <ul id="topics"></ul>
+      </div>
+    </aside>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>

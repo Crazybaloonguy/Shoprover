@@ -1,0 +1,10 @@
+# Checkpoints for controller_package loop_node (loop.launch.py)
+# Koordinaten im Frame der Karte (map/semcon.yaml), in m.
+# yaw in rad (weggelassen: Rover schaut zum nächsten Punkt), wait in s.
+#
+# Punkte setzen: Nav2 starten (./start.sh), Startpose setzen, dann
+#   ros2 launch controller_package loop.launch.py record:=true clear:=true
+# und in RViz mit "Publish Point" auf die Karte klicken. Jeder Klick wird hier gespeichert.
+frame_id: map
+wait: 2.0
+points: []

@@ -20,7 +20,7 @@ Diese Anleitung beschreibt detailliert die Einrichtung, den Build-Prozess und da
    - [Voraussetzungen & Systempakete](#31-voraussetzungen--systempakete)
    - [Workspace bauen (`install.sh` / `colcon build`)](#32-workspace-bauen-installsh--colcon-build)
    - [ROS 2 Packages im Überblick](#33-ros-2-packages-im-überblick)
-   - [Starten (`start.sh` und UWB)](#34-starten-startsh-und-uwb)
+   - [Starten (`start.sh`, UWB, Loop)](#34-starten-startsh-uwb-loop)
 4. [UWB-Tracking-System (Qorvo DWM3000EVB)](#4-uwb-tracking-system-qorvo-dwm3000evb)
    - [Tag-Seite: Raspberry Pi Pico 2 W](#41-tag-seite-raspberry-pi-pico-2-w)
    - [Rover-Seite: Raspberry Pi 4 mit 3 Ankern](#42-rover-seite-raspberry-pi-4-mit-3-ankern)
@@ -326,13 +326,14 @@ source install/setup.bash
   - Ausführlich: [uwb_package/README.md](../ros2_ws/src/uwb_package/README.md).
 - **[`controller_package`](../ros2_ws/src/controller_package/)**:
   - `launch/nav2.launch.py`: startet nur die benötigten Nav2-Server (map_server, AMCL, controller, planner, behavior, bt_navigator, velocity_smoother, collision_monitor), standardmäßig in einem Container. Parameter `params_file` und `map` sind Pflicht.
+  - `loop_node.py` + `launch/loop.launch.py`: Loop-Modus, fährt die Checkpoints aus `config/loop_points.yaml` immer wieder ab (siehe 3.4).
   - `controller_node.py`: früher Prototyp der Hinderniserkennung (Abstand < 0,5 m im 60°-Frontbereich), wird im Betrieb nicht gestartet.
 - **[`rplidar_ros`](../ros2_ws/src/rplidar_ros/)**:
   - ROS 2 Treiber für den RPLIDAR-Sensor (Standard-Topic: `/scan`).
 - **[`motor_package`](../ros2_ws/src/motor_package/)** (Prototyp, durch `hoverboard_ros2_control` ersetzt):
   - `libs/hover_serial.py`: Python-Klasse für das serielle Hoverboard-Protokoll, nützlich für Tests ohne ROS.
 
-### 3.4 Starten (`start.sh` und UWB)
+### 3.4 Starten (`start.sh`, UWB, Loop)
 
 #### 1. Antrieb, LiDAR und Navigation
 ```bash
@@ -344,11 +345,37 @@ cd ~/Shoprover
 1. `ros2 launch rplidar_ros rplidar.launch.py`
 2. `ros2 launch hoverboard_demo_bringup hoverboard.launch.py`
 3. `ros2 launch controller_package nav2.launch.py params_file:=config/nav2_amcl_new.yaml map:=map/semcon.yaml`
+4. `ros2 launch controller_package rover_control.launch.py` – `mode_manager` (Moduswechsel), `loop_node` (wartet auf „start“) und `config_server` (Einstellungen aus dem Web-Leitstand)
 
-Mit `Strg+C` werden alle Launches gemeinsam beendet. Danach am Laptop in RViz mit **2D Pose Estimate** die Startpose setzen.
+Die **Zenoh-Bridge** für den Web-Leitstand läuft getrennt davon als systemd-Dienst (von `install.sh` eingerichtet, `config/zenoh_bridge_pi.json5`, Port 7447). Prüfen mit `systemctl status zenoh-bridge-ros2dds`.
+
+Mit `Strg+C` werden alle Launches gemeinsam beendet (der Rover hält an).
+
+**Web-Leitstand auf dem PC** (Windows/Linux/macOS mit Docker, im selben WLAN wie der Pi):
+```powershell
+cd Shoprover\DockerDemoRover
+$env:ROVER_HOST="<IP des Pi>"      # gibt start.sh beim Start aus
+docker compose -f docker-compose.pc.yml up -d --build
+# http://localhost:8080
+```
+Danach die Startpose setzen: im Web-Leitstand mit **⌖ Startpose** oder in RViz mit **2D Pose Estimate**.
+
+Optionen (Umgebungsvariablen):
+
+| Variable | Standard | Bedeutung |
+|---|---|---|
+| `CONTROL` | `1` | `0` = ohne `mode_manager`/`loop_node`/`config_server`, UWB und Loop dann von Hand starten (Abschnitte 2 und 3) |
+| `INITIAL_MODE` | `idle` | Modus nach dem Start: `idle`, `manual`, `loop`, `uwb` |
+| `UWB_FOLLOW_MODE` | `navigate` | `navigate`, `hybrid` oder `following` |
+
+```bash
+INITIAL_MODE=uwb ./start.sh               # gleich der Person folgen
+```
+
+Fahr-, UWB- und Loop-Parameter stellt man im Web-Leitstand unter **⚙ Einstellungen** ein (live, auf Wunsch in `config/nav2_amcl_new.yaml` bzw. `config/rover_params.yaml` gespeichert). Den Modus (Stopp, Manuell, UWB folgen, Loop) wechselt man im Web-Leitstand oder mit `ros2 topic pub --once /rover/set_mode std_msgs/String "data: loop"`. Details: [DockerDemoRover/README.md](../DockerDemoRover/README.md).
 
 #### 2. Personenverfolgung
-Zuerst den Tag (Pico) einschalten, dann:
+Mit `start.sh` (Standard): Tag (Pico) einschalten, im Web-Leitstand **UWB folgen** wählen. Von Hand (nur mit `CONTROL=0`, sonst starten zwei Modi gleichzeitig):
 ```bash
 # Terminal 2:
 source ~/Shoprover/ros2_ws/install/setup.bash
@@ -356,6 +383,24 @@ ros2 launch uwb_package uwb.launch.py                      # Nav2 NavigateToPose
 # oder: ros2 launch uwb_package uwb.launch.py follow_mode:=hybrid
 # Distanzen und Position jeder Runde: ... log_level:=debug
 ```
+
+#### 3. Loop (Checkpoints immer wieder abfahren)
+Statt der Personenverfolgung (**nicht gleichzeitig**: beide schicken `NavigateToPose`). Nav2 läuft (`start.sh`) und die Startpose ist gesetzt.
+
+Mit `start.sh` (Standard): im Web-Leitstand **Punkte setzen** (auf den Boden klicken), **An Rover senden**, **Loop starten**. Von Hand (nur mit `CONTROL=0`):
+
+```bash
+# Terminal 2: Checkpoints platzieren – in RViz mit "Publish Point" auf die Karte klicken
+ros2 launch controller_package loop.launch.py record:=true clear:=true
+# Strg+C, dann den Loop fahren (endlos):
+ros2 launch controller_package loop.launch.py
+# Varianten: laps:=3   start_index:=2   points_file:=/pfad/datei.yaml
+```
+
+- Jeder Klick wird sofort in `config/loop_points.yaml` gespeichert (Punkte `P1`, `P2`, …). Dort lassen sich Namen, Ausrichtung `yaw` (rad) und Wartezeit `wait` (s) pro Punkt nachtragen. Ohne `yaw` schaut der Rover zum nächsten Punkt.
+- Schlägt ein Punkt fehl (blockiert), wird er nach `retry_delay` (3 s) erneut versucht, nach `max_retries` (2) übersprungen.
+- `Strg+C` bricht die laufende Navigation ab, der Rover bleibt stehen.
+- Status: `ros2 topic echo /loop/status`. In RViz `/loop/checkpoints` (PoseArray) anzeigen. Die Web-Demo zeigt die Punkte nummeriert auf der Karte.
 
 #### Nur fahren (ohne Navigation)
 ```bash

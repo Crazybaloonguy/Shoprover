@@ -14,3 +14,7 @@ MDK-ARM/*.uvguix.*
 build/
 __pycache__/
 *.py[cod]
+
+# Sicherungen des Web-Leitstands (config_server)
+config/*.bak
+config/*.tmp

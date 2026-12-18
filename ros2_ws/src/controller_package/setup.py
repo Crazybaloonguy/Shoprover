@@ -23,6 +23,9 @@ setup(
     entry_points={
         'console_scripts': [
             'controller_node = controller_package.controller_node:main',
+            'loop_node = controller_package.loop_node:main',
+            'mode_manager = controller_package.mode_manager:main',
+            'config_server = controller_package.config_server:main',
             'talker = controller_package.publisher_member_function:main',
             'listener = controller_package.subscriber_member_function:main',
         ],
