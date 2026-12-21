@@ -61,7 +61,7 @@ controller_server:
       iteration_count: 1
       prune_distance: 1.7               # >= Vorausschau (1.5 m)
       transform_tolerance: 0.5          # verspaetetes map->odom bricht die Fahrt nicht ab
-      visualize: true                   # Debug: /trajectories in RViz; kostet CPU -> danach wieder false
+      visualize: false                  # true zum Debuggen in RViz (/trajectories), kostet CPU
       regenerate_noises: true
       temperature: 0.3
       gamma: 0.015
