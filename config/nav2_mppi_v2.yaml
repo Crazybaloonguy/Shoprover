@@ -244,9 +244,9 @@ behavior_server:
     robot_base_frame: base_link
     transform_tolerance: 0.5
     simulate_ahead_time: 2.0
-    max_rotational_vel: 0.8
-    min_rotational_vel: 0.4
-    rotational_acc_lim: 1.0
+    max_rotational_vel: 0.4           # 0.8 -> Raeder gegeneinander mit Ruck, Lenkrollen schleifen, Holz knackt
+    min_rotational_vel: 0.3
+    rotational_acc_lim: 0.5           # sanfter anfahren beim Drehen auf der Stelle
 
 velocity_smoother:
   ros__parameters:

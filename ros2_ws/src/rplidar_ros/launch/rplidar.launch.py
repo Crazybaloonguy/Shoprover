@@ -4,13 +4,14 @@ from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
 # Ecksäulen des Shoprover-Rahmens (1000 x 660 mm, Säulen 30 x 30 mm, Lidar mittig).
-# Mit scripts/find_posts.py gemessen, +-3 deg Reserve. Paare [start, end] in Grad,
+# Mit scripts/find_posts.py gemessen, +-1.5 deg Reserve (vorher +-3: Ecken des Footprints lagen im
+# blinden Bereich, Stuhlbein an der Ecke wurde nicht gesehen). Paare [start, end] in Grad,
 # gegen den Uhrzeigersinn im 'laser'-Frame (0 = vorne, 90 = links).
 #   vorne links    gemessen   32 ..   36
 #   hinten links   gemessen  147 ..  150
 #   hinten rechts  gemessen -148 .. -144
 #   vorne rechts   gemessen  -34 ..  -31
-CORNER_POSTS = '29,39, 144,153, -151,-141, -37,-28'
+CORNER_POSTS = '30.5,37.5, 145.5,151.5, -149.5,-142.5, -35.5,-29.5'
 
 
 def launch_setup(context, *args, **kwargs):
