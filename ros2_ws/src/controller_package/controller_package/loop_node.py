@@ -43,6 +43,7 @@ Topics (in):
 import json
 import math
 import os
+import signal
 
 import yaml
 
@@ -380,7 +381,11 @@ class LoopNode(Node):
 
 
 def main(args=None):
-    # own Ctrl+C handling: the context stays valid, so the goal can still be canceled
+    # own Ctrl+C handling: the context stays valid, so the goal can still be canceled.
+    # Started in the background by start.sh, SIGINT arrives ignored and Python raises no
+    # KeyboardInterrupt: take Ctrl+C and SIGTERM (systemctl stop) ourselves.
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
     rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
     node = LoopNode()
     try:

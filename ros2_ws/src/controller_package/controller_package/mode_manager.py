@@ -201,6 +201,11 @@ class ModeManager(Node):
 
 
 def main(args=None):
+    # start.sh starts the launches in the background, where SIGINT arrives ignored and
+    # Python raises no KeyboardInterrupt: take Ctrl+C and SIGTERM (systemctl stop) ourselves,
+    # so shutdown() still ends a running UWB/loop process
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
     rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
     node = ModeManager()
     try:

@@ -76,14 +76,36 @@ source "/opt/ros/$ROS_DISTRO/setup.bash"
 
 source "$WS/install/setup.bash"
 
-# Beim Beenden (Strg+C oder systemctl stop) alle Launches sauber mitbeenden
-# (der mode_manager beendet dabei auch ein laufendes uwb.launch.py)
-trap "kill -INT 0" SIGINT SIGTERM
+# Beim Beenden (Strg+C oder systemctl stop) alle Launches sauber mitbeenden: zuerst die
+# Fernsteuerung (der mode_manager beendet ein laufendes uwb.launch.py, der loop_node bricht
+# die Fahrt ab, solange Nav2 noch läuft), dann den Rest. Was nach 15 s noch läuft, wird hart
+# beendet. Hintergrundprozesse eines Skripts ignorieren SIGINT von sich aus, darum
+# bekommt jeder Launch das Signal gezielt über seine PID.
+PIDS=()
+cleanup() {
+    trap '' SIGINT SIGTERM
+    echo ">>> Beende Shoprover ..."
+    for ((i = ${#PIDS[@]} - 1; i >= 0; i--)); do
+        kill -INT "${PIDS[i]}" 2>/dev/null
+        [ "$i" -eq $((${#PIDS[@]} - 1)) ] && sleep 3     # Fernsteuerung zuerst
+    done
+    for _ in $(seq 15); do
+        kill -0 "${PIDS[@]}" 2>/dev/null || break
+        sleep 1
+    done
+    kill -TERM 0 2>/dev/null          # übrig gebliebene Nodes dieser Prozessgruppe
+    sleep 2
+    echo ">>> Shoprover beendet"
+    exit 0
+}
+trap cleanup SIGINT SIGTERM
 
 ros2 launch rplidar_ros rplidar.launch.py &
+PIDS+=($!)
 sleep 3
 
 ros2 launch hoverboard_demo_bringup hoverboard.launch.py &
+PIDS+=($!)
 sleep 5
 
 #ros2 launch slam_toolbox online_async_launch.py \
@@ -94,6 +116,7 @@ sleep 5
 ros2 launch controller_package nav2.launch.py \
   params_file:="$NAV2_PARAMS" \
   map:="$MAP_FILE" &
+PIDS+=($!)
 
 # Fernsteuerung: mode_manager (Moduswechsel), loop_node (wartet auf "start"),
 # config_server (Einstellungen aus dem Web-Leitstand, schreibt nach config/)
@@ -105,6 +128,7 @@ if [ "$CONTROL" = "1" ]; then
       points_file:="$CONFIG/loop_points.yaml" \
       initial_mode:="$INITIAL_MODE" \
       uwb_follow_mode:="$UWB_FOLLOW_MODE" &
+    PIDS+=($!)
 fi
 
 wait
