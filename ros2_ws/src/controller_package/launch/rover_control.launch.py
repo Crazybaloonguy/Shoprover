@@ -42,7 +42,7 @@ def generate_launch_description():
         DeclareLaunchArgument('config_dir', default_value=config,
                               description='config folder (rover_params.yaml, files for the web page)'),
         DeclareLaunchArgument('nav2_params_file',
-                              default_value=os.path.join(config, 'nav2_amcl_new.yaml'),
+                              default_value=os.path.join(config, 'nav2_mppi.yaml'),
                               description='Nav2 parameter file (the one start.sh passes to Nav2)'),
         DeclareLaunchArgument('points_file',
                               default_value=os.path.expanduser('~/Shoprover/config/loop_points.yaml'),

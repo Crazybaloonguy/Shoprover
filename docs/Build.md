@@ -51,7 +51,7 @@ flowchart TD
             subgraph NAV2 ["Nav2 (controller_package/launch/nav2.launch.py)"]
                 BT["bt_navigator (follow_tag.xml)"]
                 PLANNER["planner_server + global_costmap"]
-                CONTROLLER["controller_server (Regulated Pure Pursuit) + local_costmap"]
+                CONTROLLER["controller_server (MPPI) + local_costmap"]
                 SMOOTH["velocity_smoother + collision_monitor"]
                 BT --> PLANNER --> CONTROLLER --> SMOOTH
             end
@@ -335,6 +335,8 @@ source install/setup.bash
 
 ### 3.4 Starten (`start.sh`, UWB, Loop)
 
+Kurzanleitung für den Betrieb (Pi starten, Leitstand am PC, Karte wechseln mit `MAP=` bzw. `./change_map.sh`): [Start_Rover.md](Start_Rover.md).
+
 #### 1. Antrieb, LiDAR und Navigation
 ```bash
 # Terminal 1:
@@ -344,7 +346,7 @@ cd ~/Shoprover
 `start.sh` startet nacheinander:
 1. `ros2 launch rplidar_ros rplidar.launch.py`
 2. `ros2 launch hoverboard_demo_bringup hoverboard.launch.py`
-3. `ros2 launch controller_package nav2.launch.py params_file:=config/nav2_amcl_new.yaml map:=map/semcon.yaml`
+3. `ros2 launch controller_package nav2.launch.py params_file:=config/nav2_mppi.yaml map:=map/semcon.yaml` (Karte mit `MAP=<name>`) (MPPI-Controller; mit `NAV2=rpp ./start.sh` stattdessen Regulated Pure Pursuit aus `config/nav2_amcl_new.yaml`)
 4. `ros2 launch controller_package rover_control.launch.py` – `mode_manager` (Moduswechsel), `loop_node` (wartet auf „start“) und `config_server` (Einstellungen aus dem Web-Leitstand)
 
 Die **Zenoh-Bridge** für den Web-Leitstand läuft getrennt davon als systemd-Dienst (von `install.sh` eingerichtet, `config/zenoh_bridge_pi.json5`, Port 7447). Prüfen mit `systemctl status zenoh-bridge-ros2dds`.
@@ -372,7 +374,7 @@ Optionen (Umgebungsvariablen):
 INITIAL_MODE=uwb ./start.sh               # gleich der Person folgen
 ```
 
-Fahr-, UWB- und Loop-Parameter stellt man im Web-Leitstand unter **⚙ Einstellungen** ein (live, auf Wunsch in `config/nav2_amcl_new.yaml` bzw. `config/rover_params.yaml` gespeichert). Den Modus (Stopp, Manuell, UWB folgen, Loop) wechselt man im Web-Leitstand oder mit `ros2 topic pub --once /rover/set_mode std_msgs/String "data: loop"`. Details: [DockerDemoRover/README.md](../DockerDemoRover/README.md).
+Fahr-, UWB- und Loop-Parameter stellt man im Web-Leitstand unter **⚙ Einstellungen** ein (live, auf Wunsch in `config/nav2_mppi.yaml` bzw. `config/rover_params.yaml` gespeichert). Den Modus (Stopp, Manuell, UWB folgen, Loop) wechselt man im Web-Leitstand oder mit `ros2 topic pub --once /rover/set_mode std_msgs/String "data: loop"`. Details: [DockerDemoRover/README.md](../DockerDemoRover/README.md).
 
 #### 2. Personenverfolgung
 Mit `start.sh` (Standard): Tag (Pico) einschalten, im Web-Leitstand **UWB folgen** wählen. Von Hand (nur mit `CONTROL=0`, sonst starten zwei Modi gleichzeitig):

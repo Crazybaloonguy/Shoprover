@@ -87,12 +87,12 @@ Im Fenster **Einstellungen** stellt man den Rover live ein, ohne Terminal auf de
 
 | Reiter | Was | Wirkt |
 |---|---|---|
-| **Fahren** | Fahrgeschwindigkeit, Höchstgeschwindigkeit und Drehrate (Smoother), Drehen auf der Stelle, Zieltoleranz, Sicherheitsabstand Planer/Controller (`inflation_radius`), Bremszeit des Collision Monitors | **sofort** am laufenden Nav2 |
+| **Fahren** | Fahrgeschwindigkeit, Höchstgeschwindigkeit und Drehrate (Smoother), Drehen auf der Stelle (bei MPPI: `FollowPath.vx_max` und `wz_max` statt `desired_linear_vel` und `rotate_to_heading_angular_vel`), Zieltoleranz, Sicherheitsabstand Planer/Controller (`inflation_radius`), Bremszeit des Collision Monitors | **sofort** am laufenden Nav2 |
 | **UWB folgen** | Ziel vor der Person, Anhalten bei Abstand, neues Ziel ab Bewegung, Ziel-Takt, Abstand Following Server | beim **nächsten Start** von „UWB folgen“ (Knopf „neu starten“) |
 | **Loop** | Wartezeit vor neuem Versuch, Versuche bis zum Überspringen | **sofort** |
-| **Dateien** | alle `*.yaml` in `config/` im Editor (z. B. `nav2_amcl_new.yaml` komplett) | beim nächsten Start von `start.sh` bzw. des Modus |
+| **Dateien** | alle `*.yaml` in `config/` im Editor (z. B. `nav2_mppi.yaml` komplett) | beim nächsten Start von `start.sh` bzw. des Modus |
 
-- Mit dem Haken „Auch in die Datei schreiben“ (Standard) bleibt ein Wert nach einem Neustart erhalten. Nav2-Werte landen in `config/nav2_amcl_new.yaml`, UWB- und Loop-Werte in `config/rover_params.yaml`.
+- Mit dem Haken „Auch in die Datei schreiben“ (Standard) bleibt ein Wert nach einem Neustart erhalten. Nav2-Werte landen in der Datei, die `start.sh` an Nav2 gibt (Standard `config/nav2_mppi.yaml`, mit `NAV2=rpp` `config/nav2_amcl_new.yaml`), UWB- und Loop-Werte in `config/rover_params.yaml`.
 - Geändert wird nur die eine Zeile, Kommentare bleiben erhalten. Die alte Fassung liegt als `<datei>.bak` daneben (nicht im Git).
 - Grenzen (z. B. Fahrgeschwindigkeit 0,1 … 1,0 m/s) prüft der Pi. Der Editor speichert nur gültiges YAML.
 - Welche Werte es gibt, steht in `PARAMS` in `config_server.py`. Weitere Werte dort eintragen.
@@ -198,6 +198,7 @@ SIM_MAP=semcon docker compose -f docker-compose.sim.yml up -d
 |---|---|---|
 | `SIM_MAP` | leer | Name einer Karte in `map/` (`semcon`, `shoprover`) oder Pfad zu einer `.yaml` im Container; leer = Supermarkt |
 | `SIM_CHECKPOINTS` | `/shoprover/config/loop_points.yaml` | Checkpoints für diese Karte |
+| `SIM_NAV2` | `/shoprover/config/nav2_mppi.yaml` | Nav2-Datei des Rovers: Geschwindigkeit, Drehrate, Beschleunigung, Inflation, Footprint und Zieltoleranz der Simulation kommen von dort (MPPI: `vx_max`, `wz_max`, `ax_max`, `az_max`). Für RPP `/shoprover/config/nav2_amcl_new.yaml` |
 
 - **Checkpoints:** aus `config/loop_points.yaml`, wenn dort Punkte stehen und alle auf freier Fläche der Karte liegen. Sonst wählt die Simulation selbst 4 weit auseinanderliegende, erreichbare Punkte (`P1` … `P4`) und schreibt sie ins Log (`docker logs`).
 - **Person:** läuft die Runde über die Checkpoints (Weg per A*) und bleibt an jedem 3 s stehen. **Rover** startet am ersten Checkpoint.

@@ -76,7 +76,14 @@ ACCEL, DECEL, TURN_ACCEL = 0.5, 0.8, 1.2
 LASER = (0.35, 0.0)                                   # laser position in base_link
 LASER_RANGE = 10.0
 INSCRIBED = 0.33
-INFLATION = 0.7
+INFLATION = 0.7                                       # global costmap (planner)
+LOCAL_INFLATION = 0.7
+COST_SCALING = 4.0
+GOAL_TOLERANCE = 0.25
+SPEED_PARAM = ('FollowPath.desired_linear_vel', 'FollowPath.rotate_to_heading_angular_vel')
+CONTROLLER = 'Regulated Pure Pursuit'
+# Limits above are overwritten from the Nav2 file of the rover (load_nav2)
+SIM_NAV2 = os.environ.get('SIM_NAV2', '/shoprover/config/nav2_mppi.yaml')
 BODY = [(x, y) for x in (-0.5, 0.0, 0.5) for y in (-0.31, 0.31)] + [(0.5, 0.0), (-0.5, 0.0)]
 CMD_TIMEOUT = 0.5
 LEAVE_CELLS = 5                                       # planner cells (0.5 m) to get off a wall
@@ -93,6 +100,45 @@ AUTO_CHECKPOINTS = 4                                  # when the checkpoint file
 CHECKPOINT_PAUSE = 3.0                                # s the person stands at a checkpoint
 PERSON_LEAD = 2.5                                     # m the person starts ahead of the rover
 MAP = None                                            # load_map() result, set by main()
+
+
+def load_nav2(path):
+    """Take the limits of the simulated rover from the rover's Nav2 file."""
+    global MAX_SPEED, MAX_TURN, ACCEL, DECEL, TURN_ACCEL, INSCRIBED, INFLATION
+    global LOCAL_INFLATION, COST_SCALING, GOAL_TOLERANCE, SPEED_PARAM, CONTROLLER
+    import yaml
+    with open(path) as f:
+        d = yaml.safe_load(f)
+    ctrl = d['controller_server']['ros__parameters']
+    fp = ctrl['FollowPath']
+    if 'mppi' in str(fp.get('plugin', '')).lower():
+        CONTROLLER = 'MPPI'
+        SPEED_PARAM = ('FollowPath.vx_max', 'FollowPath.wz_max')
+        MAX_SPEED = float(fp.get('vx_max', MAX_SPEED))
+        MAX_TURN = float(fp.get('wz_max', MAX_TURN))
+        ACCEL = float(fp.get('ax_max', ACCEL))
+        DECEL = abs(float(fp.get('ax_min', -DECEL)))
+        TURN_ACCEL = float(fp.get('az_max', TURN_ACCEL))
+    else:
+        MAX_SPEED = float(fp.get('desired_linear_vel', MAX_SPEED))
+        MAX_TURN = float(fp.get('rotate_to_heading_angular_vel', MAX_TURN))
+    smoother = d.get('velocity_smoother', {}).get('ros__parameters', {})
+    if smoother.get('max_velocity'):
+        MAX_TURN = min(MAX_TURN, float(smoother['max_velocity'][2]))
+    GOAL_TOLERANCE = float(ctrl.get('general_goal_checker', {}).get('xy_goal_tolerance',
+                                                                       GOAL_TOLERANCE))
+    glob = d['global_costmap']['global_costmap']['ros__parameters']
+    infl = glob.get('inflation_layer', {})
+    INFLATION = float(infl.get('inflation_radius', INFLATION))
+    COST_SCALING = float(infl.get('cost_scaling_factor', COST_SCALING))
+    LOCAL_INFLATION = float(d['local_costmap']['local_costmap']['ros__parameters']
+                            .get('inflation_layer', {}).get('inflation_radius', LOCAL_INFLATION))
+    try:                                              # half width of the footprint + padding
+        fpts = yaml.safe_load(glob['footprint'])
+        INSCRIBED = min(max(abs(p[1]) for p in fpts), max(abs(p[0]) for p in fpts)) \
+            + float(glob.get('footprint_padding', 0.0))
+    except (KeyError, TypeError, ValueError):
+        pass
 
 
 def map_path(name):
@@ -245,7 +291,7 @@ class Grid:
             return 99
         if d > INFLATION:
             return 0
-        return max(1, int(98 * math.exp(-4.0 * (d - INSCRIBED))))
+        return max(1, int(98 * math.exp(-COST_SCALING * (d - INSCRIBED))))
 
     def inflate(self):
         """Breadth-first distance from occupied cells, up to INFLATION."""
@@ -460,23 +506,25 @@ def map_scene(planner, grid):
 
 
 # Nodes with the parameters the settings page of the web demo changes (config_server).
-# Their names and values match config/nav2_amcl_new.yaml; the simulation drives with
-# desired_linear_vel and max_velocity, the others are only there to be changed.
-SIM_PARAM_NODES = {
-    ('controller_server', ''): {'FollowPath.desired_linear_vel': MAX_SPEED,
-                                'FollowPath.rotate_to_heading_angular_vel': MAX_TURN,
-                                'general_goal_checker.xy_goal_tolerance': 0.25,
-                                'general_goal_checker.yaw_goal_tolerance': 0.25},
-    ('velocity_smoother', ''): {'max_velocity': [MAX_SPEED, 0.0, MAX_TURN]},
-    ('global_costmap', 'global_costmap'): {'inflation_layer.inflation_radius': 0.7},
-    ('local_costmap', 'local_costmap'): {'inflation_layer.inflation_radius': 0.7},
-    ('collision_monitor', ''): {'FootprintApproach.time_before_collision': 1.0},
-}
+# Names as in the Nav2 file (SIM_NAV2): MPPI FollowPath.vx_max / wz_max, Regulated Pure
+# Pursuit desired_linear_vel / rotate_to_heading_angular_vel. The simulation drives with
+# the speed and max_velocity, the others are only there to be changed.
+def sim_param_nodes():
+    speed, turn = SPEED_PARAM
+    return {
+        ('controller_server', ''): {speed: MAX_SPEED, turn: MAX_TURN,
+                                    'general_goal_checker.xy_goal_tolerance': GOAL_TOLERANCE,
+                                    'general_goal_checker.yaw_goal_tolerance': 0.25},
+        ('velocity_smoother', ''): {'max_velocity': [MAX_SPEED, 0.0, MAX_TURN]},
+        ('global_costmap', 'global_costmap'): {'inflation_layer.inflation_radius': INFLATION},
+        ('local_costmap', 'local_costmap'): {'inflation_layer.inflation_radius': LOCAL_INFLATION},
+        ('collision_monitor', ''): {'FootprintApproach.time_before_collision': 1.0},
+    }
 
 
 def param_nodes():
     nodes = {}
-    for (name, ns), params in SIM_PARAM_NODES.items():
+    for (name, ns), params in sim_param_nodes().items():
         node = Node(name, namespace=ns)
         for key, value in params.items():
             node.declare_parameter(key, value)
@@ -814,7 +862,7 @@ class FakeRover(Node):
 
     def speed(self):
         node = self.params.get('controller_server')
-        v = float(node.get_parameter('FollowPath.desired_linear_vel').value) if node else MAX_SPEED
+        v = float(node.get_parameter(SPEED_PARAM[0]).value) if node else MAX_SPEED
         return min(v, self.limit(0))
 
     def escape_move(self, w):
@@ -1011,6 +1059,10 @@ class FakeRover(Node):
 
 def main():
     global MAP, RES, ORIGIN, SIM_MAP_FILE
+    if SIM_NAV2 and os.path.isfile(SIM_NAV2):
+        load_nav2(SIM_NAV2)
+        print(f'>>> Nav2 {SIM_NAV2}: {CONTROLLER}, {MAX_SPEED} m/s, {MAX_TURN} rad/s, '
+              f'inflation {INFLATION} m', flush=True)
     SIM_MAP_FILE = map_path(os.environ.get('SIM_MAP', ''))
     if SIM_MAP_FILE:
         MAP = load_map(SIM_MAP_FILE)

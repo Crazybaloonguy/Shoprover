@@ -10,7 +10,9 @@ kept as <file>.bak.
     ros2 launch controller_package rover_control.launch.py    # starts it
 
 Which file holds which parameter:
-    Nav2 nodes             nav2_params_file (the file start.sh passes to Nav2)
+    Nav2 nodes             nav2_params_file (the file start.sh passes to Nav2, default
+                           nav2_mppi.yaml; with MPPI the controller settings are
+                           FollowPath.vx_max / wz_max, see MPPI_PARAMS)
     uwb_node, loop_node    config_dir/rover_params.yaml (read by uwb.launch.py
                            and rover_control.launch.py, overrides their defaults)
 
@@ -88,6 +90,25 @@ PARAMS = {
 }
 STARTUP_ONLY = {'uwb_node'}           # read their parameters only at start
 
+# The controller in nav2_params_file decides the names of the controller settings.
+# PARAMS holds the ones of Regulated Pure Pursuit; with MPPI these replace them.
+MPPI_PARAMS = {
+    'nav.speed': ('nav2', 'controller_server', 'FollowPath.vx_max', NAV2,
+                  'Fahrgeschwindigkeit (MPPI vx_max)', 'm/s', 0.1, 1.0, 0.05),
+    'nav.rotate': ('nav2', 'controller_server', 'FollowPath.wz_max', NAV2,
+                   'Drehrate Controller (MPPI wz_max)', 'rad/s', 0.2, 2.0, 0.1),
+}
+
+
+def controller_plugin(path):
+    """plugin of controller_server FollowPath in a Nav2 params file ('' if not found)."""
+    try:
+        with open(path, encoding='utf-8') as f:
+            data = yaml.safe_load(f) or {}
+        return str(data['controller_server']['ros__parameters']['FollowPath']['plugin'])
+    except (OSError, yaml.YAMLError, KeyError, TypeError):
+        return ''
+
 
 # ------------------------------------------------------------------ YAML text editing
 def format_value(value):
@@ -163,15 +184,18 @@ class ConfigServer(Node):
     def __init__(self):
         super().__init__('config_server')
         self.declare_parameter('config_dir', os.path.expanduser('~/Shoprover/config'))
-        self.declare_parameter('nav2_params_file', '')      # empty: config_dir/nav2_amcl_new.yaml
+        self.declare_parameter('nav2_params_file', '')      # empty: config_dir/nav2_mppi.yaml
         self.declare_parameter('rover_params_file', '')     # empty: config_dir/rover_params.yaml
         self.dir = os.path.abspath(os.path.expanduser(self.get_parameter('config_dir').value))
         self.files = {
             NAV2: self.get_parameter('nav2_params_file').value
-            or os.path.join(self.dir, 'nav2_amcl_new.yaml'),
+            or os.path.join(self.dir, 'nav2_mppi.yaml'),
             ROVER: self.get_parameter('rover_params_file').value
             or os.path.join(self.dir, 'rover_params.yaml'),
         }
+        self.controller = controller_plugin(self.files[NAV2])
+        if 'mppi' in self.controller.lower():
+            PARAMS.update(MPPI_PARAMS)
         self.live = {}                 # key -> live value (None = node not running)
         self.clients_get, self.clients_set = {}, {}
         self.mtimes = {}
@@ -183,7 +207,8 @@ class ConfigServer(Node):
         self.create_subscription(String, 'config/set', self.guarded(self.on_set), 10)
         self.create_subscription(String, 'config/write', self.guarded(self.on_write), 10)
         self.create_timer(2.0, self.poll)
-        self.get_logger().info(f'config dir {self.dir}, files {self.files}')
+        self.get_logger().info(f'config dir {self.dir}, files {self.files}, '
+                               f'controller {self.controller or "?"}')
         self.poll()
 
     # ------------------------------------------------------------ helpers

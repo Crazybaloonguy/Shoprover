@@ -24,6 +24,8 @@ Der Roboter folgt autonom der ihm zugewiesenen Person, transportiert Einkäufe u
 
 Detaillierte Anweisungen zum Flashen der Firmware, Kompilieren des ROS 2 Workspaces und zur Verkabelung sind in [docs/Build.md](docs/Build.md) dokumentiert.
 
+**Rover starten (Betrieb, Karte wechseln):** [docs/Start_Rover.md](docs/Start_Rover.md).
+
 ## Hardware
 
 - Raspberry Pi (Zentral Steuerung, Sensorverarbeitung und Navigationslogik.)

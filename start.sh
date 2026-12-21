@@ -7,6 +7,10 @@
 #   ./start.sh jazzy           # ROS-Distro vorgeben
 #   CONTROL=0 ./start.sh       # ohne Fernsteuerung (UWB/Loop von Hand starten)
 #   INITIAL_MODE=uwb UWB_FOLLOW_MODE=hybrid ./start.sh   # gleich losfolgen
+#   NAV2=rpp ./start.sh        # Regulated Pure Pursuit statt MPPI (nav2_amcl_new.yaml)
+#   MAP=shoprover ./start.sh   # andere Karte aus map/ (Standard: semcon)
+#
+# Karte im laufenden Betrieb wechseln (ohne Neustart): ./change_map.sh <name>
 #
 # Der Web-Leitstand läuft auf dem PC (DockerDemoRover/docker-compose.pc.yml). Die Daten
 # holt er über die Zenoh-Bridge, die als eigener Dienst auf dem Pi läuft (install.sh,
@@ -21,7 +25,35 @@
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WS="$REPO_DIR/ros2_ws"
 CONFIG="$REPO_DIR/config"
-NAV2_PARAMS="$CONFIG/nav2_amcl_new.yaml"     # auch die Datei, die der Web-Leitstand bei Nav2-Einstellungen schreibt
+# Nav2-Konfiguration: NAV2=mppi (Standard, MPPI-Controller) oder NAV2=rpp (Regulated Pure
+# Pursuit, nav2_amcl_new.yaml) oder ein Dateiname in config/. Das ist auch die Datei, in die
+# der Web-Leitstand Nav2-Einstellungen schreibt.
+NAV2="${NAV2:-mppi}"
+case "$NAV2" in
+    mppi) NAV2_PARAMS="$CONFIG/nav2_mppi.yaml" ;;
+    rpp)  NAV2_PARAMS="$CONFIG/nav2_amcl_new.yaml" ;;
+    /*)   NAV2_PARAMS="$NAV2" ;;
+    *)    NAV2_PARAMS="$CONFIG/$NAV2" ;;
+esac
+if [ ! -f "$NAV2_PARAMS" ]; then
+    echo "FEHLER: Nav2-Konfiguration $NAV2_PARAMS nicht gefunden (NAV2=mppi|rpp|<datei>)."
+    exit 1
+fi
+echo ">>> Nav2-Konfiguration: $NAV2_PARAMS"
+
+# Karte: MAP=semcon (Standard) oder ein anderer Name aus map/ (MAP=shoprover) oder ein
+# Pfad zu einer .yaml. Alle Karten anzeigen: ls map/*.yaml
+MAP="${MAP:-semcon}"
+case "$MAP" in
+    /*)      MAP_FILE="$MAP" ;;
+    *.yaml)  MAP_FILE="$REPO_DIR/map/$MAP" ;;
+    *)       MAP_FILE="$REPO_DIR/map/$MAP.yaml" ;;
+esac
+if [ ! -f "$MAP_FILE" ]; then
+    echo "FEHLER: Karte $MAP_FILE nicht gefunden. Vorhanden:" $(cd "$REPO_DIR/map" && ls *.yaml)
+    exit 1
+fi
+echo ">>> Karte: $MAP_FILE"
 
 CONTROL="${CONTROL:-1}"
 INITIAL_MODE="${INITIAL_MODE:-idle}"
@@ -61,7 +93,7 @@ sleep 5
 
 ros2 launch controller_package nav2.launch.py \
   params_file:="$NAV2_PARAMS" \
-  map:="$REPO_DIR/map/semcon.yaml" &
+  map:="$MAP_FILE" &
 
 # Fernsteuerung: mode_manager (Moduswechsel), loop_node (wartet auf "start"),
 # config_server (Einstellungen aus dem Web-Leitstand, schreibt nach config/)
