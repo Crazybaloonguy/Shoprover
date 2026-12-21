@@ -14,6 +14,9 @@ services:
       SIM: "1"
       FOOTPRINT: "1.02x0.62"
       SIM_INITIAL_MODE: uwb        # Startmodus der Simulation: idle, manual, uwb oder loop
+      # Aufgezeichnete Karte aus ../map statt des eingebauten Supermarkts, z. B. semcon
+      # oder shoprover (leer = Supermarkt). Aufruf: SIM_MAP=semcon docker compose -f ... up -d
+      SIM_MAP: ${SIM_MAP:-}
     volumes:
       # Webseite direkt aus dem Ordner: Änderungen an app/static wirken nach F5 ohne Neubau
       - ./app/static:/app/static:ro
@@ -21,3 +24,5 @@ services:
       # Simulation arbeitet auf einer Kopie in /tmp/config)
       - ../ros2_ws/src/controller_package/controller_package/config_server.py:/shoprover/config_server.py:ro
       - ../config:/shoprover/config:ro
+      # aufgezeichnete Karten (.yaml + .pgm) für SIM_MAP
+      - ../map:/shoprover/map:ro

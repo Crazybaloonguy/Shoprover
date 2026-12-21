@@ -186,6 +186,24 @@ Alle Modi gehen auch in der Simulation: UWB folgen (Startmodus, `SIM_INITIAL_MOD
 
 `app/static/` ist in den Container eingebunden: Änderungen an der Webseite wirken nach F5 ohne Neubau.
 
+### Simulation mit aufgezeichneter Karte
+
+Statt des eingebauten Supermarkts kann die Simulation eine Karte aus `map/` laden (Format des Nav2 `map_server`: `.yaml` + `.pgm`):
+
+```bash
+SIM_MAP=semcon docker compose -f docker-compose.sim.yml up -d
+```
+
+| Variable | Standard | Bedeutung |
+|---|---|---|
+| `SIM_MAP` | leer | Name einer Karte in `map/` (`semcon`, `shoprover`) oder Pfad zu einer `.yaml` im Container; leer = Supermarkt |
+| `SIM_CHECKPOINTS` | `/shoprover/config/loop_points.yaml` | Checkpoints für diese Karte |
+
+- **Checkpoints:** aus `config/loop_points.yaml`, wenn dort Punkte stehen und alle auf freier Fläche der Karte liegen. Sonst wählt die Simulation selbst 4 weit auseinanderliegende, erreichbare Punkte (`P1` … `P4`) und schreibt sie ins Log (`docker logs`).
+- **Person:** läuft die Runde über die Checkpoints (Weg per A*) und bleibt an jedem 3 s stehen. **Rover** startet am ersten Checkpoint.
+- Unbekannte Bereiche der Karte (grau) gelten als Wand. Einkaufswagen und anderer Kunde gibt es nur im Supermarkt.
+- Neue Karte: `.yaml` und `.pgm` nach `map/` legen und den Container mit dem neuen `SIM_MAP` neu starten, ein Neubau ist nicht nötig.
+
 ## REST-API
 
 | Pfad | Inhalt |

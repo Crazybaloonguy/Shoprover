@@ -79,9 +79,87 @@ INSCRIBED = 0.33
 INFLATION = 0.7
 BODY = [(x, y) for x in (-0.5, 0.0, 0.5) for y in (-0.31, 0.31)] + [(0.5, 0.0), (-0.5, 0.0)]
 CMD_TIMEOUT = 0.5
+LEAVE_CELLS = 5                                       # planner cells (0.5 m) to get off a wall
+BACKUP_SPEED, BACKUP_TIME = 0.1, 2.5                  # stuck turning next to a wall: escape
 
 LATCHED = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                      durability=DurabilityPolicy.TRANSIENT_LOCAL)
+
+# Recorded map instead of the built-in supermarket (map_server format: .yaml + .pgm).
+# SIM_MAP=semcon means /shoprover/map/semcon.yaml (docker-compose.sim.yml mounts ../map there).
+MAP_DIR = '/shoprover/map'
+SIM_CHECKPOINTS = os.environ.get('SIM_CHECKPOINTS', '/shoprover/config/loop_points.yaml')
+AUTO_CHECKPOINTS = 4                                  # when the checkpoint file has none
+CHECKPOINT_PAUSE = 3.0                                # s the person stands at a checkpoint
+PERSON_LEAD = 2.5                                     # m the person starts ahead of the rover
+MAP = None                                            # load_map() result, set by main()
+
+
+def map_path(name):
+    name = name.strip()
+    if not name:
+        return None
+    if '/' not in name:
+        name = os.path.join(MAP_DIR, name)
+    if not os.path.splitext(name)[1]:
+        name += '.yaml'
+    return name
+
+
+def read_pgm(path):
+    """PGM (P5 binary or P2 text) -> width, height, maxval, pixels (top row first)."""
+    with open(path, 'rb') as f:
+        raw = f.read()
+    magic = raw[:2]
+    if magic not in (b'P5', b'P2'):
+        raise ValueError(f'{path}: no PGM file (P5/P2)')
+    tokens, pos = [], 2
+    while len(tokens) < 3:
+        while raw[pos:pos + 1].isspace():
+            pos += 1
+        if raw[pos:pos + 1] == b'#':
+            pos = raw.index(b'\n', pos) + 1
+            continue
+        start = pos
+        while not raw[pos:pos + 1].isspace():
+            pos += 1
+        tokens.append(int(raw[start:pos]))
+    w, h, maxval = tokens
+    if magic == b'P5':
+        if maxval > 255:
+            raise ValueError(f'{path}: 16-bit PGM is not supported')
+        pixels = raw[pos + 1:pos + 1 + w * h]
+    else:
+        pixels = [int(v) for v in raw[pos:].split()][:w * h]
+    if len(pixels) < w * h:
+        raise ValueError(f'{path}: image data too short')
+    return w, h, maxval, pixels
+
+
+def load_map(path):
+    """map_server .yaml + image -> (resolution, origin, width, height, OccupancyGrid data)."""
+    import yaml
+    with open(path) as f:
+        meta = yaml.safe_load(f)
+    image = meta['image']
+    if not os.path.isabs(image):
+        image = os.path.join(os.path.dirname(path), image)
+    w, h, maxval, px = read_pgm(image)
+    origin = meta.get('origin') or [0.0, 0.0, 0.0]
+    negate = int(meta.get('negate', 0))
+    occupied_thresh = float(meta.get('occupied_thresh', 0.65))
+    free_thresh = float(meta.get('free_thresh', 0.196))
+    data = array.array('b', [-1]) * (w * h)
+    for row in range(h):                             # image: top row = largest y
+        j = h - 1 - row
+        for i in range(w):
+            v = px[row * w + i]
+            p = v / maxval if negate else (maxval - v) / maxval
+            if p > occupied_thresh:
+                data[j * w + i] = 100
+            elif p < free_thresh:
+                data[j * w + i] = 0
+    return float(meta['resolution']), (float(origin[0]), float(origin[1])), w, h, data
 
 
 def quat(yaw):
@@ -105,7 +183,13 @@ def ramp(value, target, up, down):
 
 
 class Grid:
-    def __init__(self):
+    def __init__(self, loaded=None):
+        if loaded is not None:                        # recorded map (load_map)
+            _, _, self.w, self.h, self.data = loaded
+            self.fill_unknown_specks()
+            self.occ = bytearray(1 if v == 100 else 0 for v in self.data)
+            self.static_cost = self.inflate()
+            return
         self.w = int(SIZE[0] / RES)
         self.h = int(SIZE[1] / RES)
         self.occ = bytearray(self.w * self.h)         # 1 = occupied (static)
@@ -124,6 +208,22 @@ class Grid:
                     self.data[j * self.w + i] = 0
         self.static_cost = self.inflate()
 
+    def fill_unknown_specks(self):
+        """Recorded maps have single unknown cells inside free space (scan noise): free them."""
+        w, data = self.w, self.data
+        for _ in range(2):
+            change = []
+            for j in range(1, self.h - 1):
+                for i in range(1, w - 1):
+                    k = j * w + i
+                    if data[k] == -1:
+                        free = sum(data[k + d] == 0 for d in (-w - 1, -w, -w + 1, -1, 1,
+                                                                w - 1, w, w + 1))
+                        if free >= 5:
+                            change.append(k)
+            for k in change:
+                data[k] = 0
+
     def center(self, i, j):
         return ORIGIN[0] + (i + 0.5) * RES, ORIGIN[1] + (j + 0.5) * RES
 
@@ -133,7 +233,9 @@ class Grid:
 
     def occupied(self, x, y):
         c = self.cell(x, y)
-        return c is None or self.occ[c[1] * self.w + c[0]] == 1
+        if c is None:
+            return True
+        return self.occ[c[1] * self.w + c[0]] == 1
 
     @staticmethod
     def cost(d):
@@ -230,6 +332,14 @@ class Planner:
         return 0 <= i < self.w and 0 <= j < self.h and self.cost[j * self.w + i] < 99 \
             and (i, j) not in blocked
 
+    def leave(self, n, s, blocked):
+        """Near the start a cell close to a wall (not in it) may be crossed, so the
+        rover gets away from a wall it stands next to (Nav2 plans out of there as well)."""
+        i, j = n
+        return abs(i - s[0]) <= LEAVE_CELLS and abs(j - s[1]) <= LEAVE_CELLS \
+            and 0 <= i < self.w and 0 <= j < self.h and self.cost[j * self.w + i] < 100 \
+            and n not in blocked
+
     def plan(self, start, goal, circles=()):
         blocked = self.blocked_cells(circles)
         s, g = self.cell(*start), self.cell(*goal)
@@ -253,7 +363,7 @@ class Planner:
             ci, cj = cur
             for di, dj, dd in self.STEPS:
                 n = (ci + di, cj + dj)
-                if not self.free(*n, blocked) and n != g:
+                if not self.free(*n, blocked) and n != g and not self.leave(n, s, blocked):
                     continue
                 new = cost_so_far[cur] + dd * (1.0 + self.cost[n[1] * self.w + n[0]] / 25.0)
                 if new < cost_so_far.get(n, math.inf):
@@ -275,6 +385,78 @@ class Planner:
             a, b, c = pts[max(k - 2, 0)], pts[k], pts[min(k + 2, len(pts) - 1)]
             smooth[k] = ((a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0)
         return smooth
+
+
+def read_checkpoints(path, planner):
+    """Checkpoints from a loop_points.yaml that lie on free space of this map, else []."""
+    import yaml
+    try:
+        with open(path) as f:
+            points = (yaml.safe_load(f) or {}).get('points') or []
+        result = [(str(p.get('name') or f'P{i + 1}'), float(p['x']), float(p['y']))
+                  for i, p in enumerate(points)]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, yaml.YAMLError):
+        return []
+    for _, x, y in result:
+        i, j = planner.cell(x, y)
+        if not planner.free(i, j, ()):
+            return []                                 # file belongs to another map
+    return result
+
+
+def auto_checkpoints(planner, n):
+    """n points far apart on open floor (>= INFLATION from walls), all reachable."""
+    w = planner.w
+    # largest connected area the rover can drive in
+    seen, best = bytearray(w * planner.h), []
+    for start in range(w * planner.h):
+        if seen[start] or planner.cost[start] >= 99:
+            continue
+        seen[start] = 1
+        comp, queue = [], deque([start])
+        while queue:
+            k = queue.popleft()
+            comp.append(k)
+            i, j = k % w, k // w
+            for di, dj in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                ni, nj = i + di, j + dj
+                nk = nj * w + ni
+                if 0 <= ni < w and 0 <= nj < planner.h and not seen[nk] \
+                        and planner.cost[nk] < 99:
+                    seen[nk] = 1
+                    queue.append(nk)
+        open_floor = [k for k in comp if planner.cost[k] == 0]
+        if len(open_floor) > len(best):
+            best = open_floor
+    if not best:
+        raise RuntimeError('map has no free space for the rover')
+    pts = [planner.center(k % w, k // w) for k in best]
+    cx = sum(p[0] for p in pts) / len(pts)
+    cy = sum(p[1] for p in pts) / len(pts)
+    chosen = [max(pts, key=lambda p: math.dist(p, (cx, cy)))]
+    dmin = [math.dist(p, chosen[0]) for p in pts]
+    while len(chosen) < min(n, len(pts)):             # farthest point sampling
+        k = max(range(len(pts)), key=dmin.__getitem__)
+        chosen.append(pts[k])
+        dmin = [min(d, math.dist(p, pts[k])) for d, p in zip(dmin, pts)]
+    chosen.sort(key=lambda p: math.atan2(p[1] - cy, p[0] - cx))   # round trip
+    return [(f'P{i + 1}', round(x, 2), round(y, 2)) for i, (x, y) in enumerate(chosen)]
+
+
+def map_scene(planner, grid):
+    """Checkpoints, walking route of the person and its pauses for a recorded map."""
+    checkpoints = read_checkpoints(SIM_CHECKPOINTS, planner) if SIM_CHECKPOINTS else []
+    if len(checkpoints) < 2:
+        checkpoints = auto_checkpoints(planner, AUTO_CHECKPOINTS)
+    route, pauses = [], {}
+    for k, (_, x, y) in enumerate(checkpoints):
+        _, nx, ny = checkpoints[(k + 1) % len(checkpoints)]
+        pauses[len(route)] = CHECKPOINT_PAUSE
+        route.append((x, y))
+        seg = planner.plan((x, y), (nx, ny))
+        # smoothing may cut a corner: drop points that ended up in a wall
+        route.extend([q for q in seg[1:-1] if not grid.occupied(*q)] if seg else [])
+    return checkpoints, route, pauses
 
 
 # Nodes with the parameters the settings page of the web demo changes (config_server).
@@ -307,15 +489,35 @@ class FakeRover(Node):
     def __init__(self):
         super().__init__('shoprover_fake_rover')
         self.params = {}      # param_nodes(), set by main()
-        self.grid = Grid()
+        self.grid = Grid(MAP)
         self.planner = Planner(self.grid)
-        self.get_logger().info(f'supermarket {self.grid.w}x{self.grid.h} cells ready')
+        if MAP is None:
+            checkpoints = CHECKPOINTS
+            self.route, self.pauses, self.dynamic = ROUTE, PAUSES, DYNAMIC
+            self.wp = 1                              # next waypoint of the person
+            self.person = [3.0, ROUTE[0][1]]
+            self.pose = [0.6, 1.0, 0.0]
+            self.get_logger().info(f'supermarket {self.grid.w}x{self.grid.h} cells ready')
+        else:
+            checkpoints, self.route, self.pauses = map_scene(self.planner, self.grid)
+            self.dynamic = []                        # cart and shopper only in the supermarket
+            # rover on the first checkpoint, the person PERSON_LEAD ahead on the route
+            k, walked = 0, 0.0
+            while k + 1 < len(self.route) and walked < PERSON_LEAD:
+                walked += math.dist(self.route[k], self.route[k + 1])
+                k += 1
+            self.person = list(self.route[k])
+            self.wp = (k + 1) % len(self.route)
+            x, y = self.route[0]
+            self.pose = [x, y, math.atan2(self.person[1] - y, self.person[0] - x)]
+            self.get_logger().info(
+                f'map {SIM_MAP_FILE}: {self.grid.w}x{self.grid.h} cells, checkpoints '
+                + ', '.join(f'{n} ({x:.2f}, {y:.2f})' for n, x, y in checkpoints))
 
-        self.wp = 1                                  # next waypoint of the person
         self.pause = 0.0
-        self.person = [3.0, ROUTE[0][1]]
-        self.pose = [0.6, 1.0, 0.0]
         self.v, self.w = 0.0, 0.0
+        self.backup_left = 0.0       # s still escaping (recovery)
+        self.escape = (0.0, 0.0)     # (v, w) of the escape move
 
         # navigation
         self.path = None             # planned way [(x, y), ...]
@@ -330,7 +532,7 @@ class FakeRover(Node):
         self.follow_mode = 'navigate'
         # loop (like controller_package loop_node)
         self.loop_points = [{'name': n, 'x': x, 'y': y, 'yaw': None, 'wait': None}
-                            for n, x, y in CHECKPOINTS]
+                            for n, x, y in checkpoints]
         self.loop_wait = 2.0
         self.loop_running = False
         self.loop_index = 0
@@ -412,7 +614,7 @@ class FakeRover(Node):
 
     def circles(self):
         """Dynamic obstacles: cart, other shopper and the legs of the person."""
-        return DYNAMIC + [(self.person[0], self.person[1], 0.2)]
+        return self.dynamic + [(self.person[0], self.person[1], 0.2)]
 
     def collides(self, x, y, yaw):
         c, s = math.cos(yaw), math.sin(yaw)
@@ -552,7 +754,7 @@ class FakeRover(Node):
     # --- navigation (instead of Nav2)
     def navigate(self, x, y, yaw):
         self.target = (x, y, yaw)
-        self.path = self.planner.plan(self.pose[:2], (x, y), DYNAMIC)
+        self.path = self.planner.plan(self.pose[:2], (x, y), self.dynamic)
         self.last_plan = self.get_clock().now().nanoseconds / 1e9
         self.nav_state = GoalStatus.STATUS_EXECUTING if self.path else GoalStatus.STATUS_ABORTED
         if not self.path:
@@ -615,6 +817,22 @@ class FakeRover(Node):
         v = float(node.get_parameter('FollowPath.desired_linear_vel').value) if node else MAX_SPEED
         return min(v, self.limit(0))
 
+    def escape_move(self, w):
+        """First collision-free move of back up, creep forward, turn the other way."""
+        x0, y0, yaw0 = self.pose
+        for v, turn, t in ((-BACKUP_SPEED, 0.0, BACKUP_TIME), (BACKUP_SPEED, 0.0, BACKUP_TIME),
+                           (0.0, -math.copysign(0.5 * MAX_TURN, w), 2.0)):
+            x, y, yaw = x0, y0, yaw0
+            for _ in range(int(t / self.dt) + 4):     # + braking
+                yaw += turn * self.dt
+                x += v * math.cos(yaw) * self.dt
+                y += v * math.sin(yaw) * self.dt
+                if self.collides(x, y, yaw):
+                    break
+            else:
+                return v, turn, t
+        return None
+
     # --- simulation
     def step(self):
         dt = self.dt
@@ -623,14 +841,14 @@ class FakeRover(Node):
         if self.pause > 0.0:
             self.pause -= dt
         else:
-            tx, ty = ROUTE[self.wp]
+            tx, ty = self.route[self.wp]
             dx, dy = tx - self.person[0], ty - self.person[1]
             d = math.hypot(dx, dy)
             stepl = PERSON_SPEED * dt
             if d <= stepl:
                 self.person = [tx, ty]
-                self.pause = PAUSES.get(self.wp, 0.0)
-                self.wp = (self.wp + 1) % len(ROUTE)
+                self.pause = self.pauses.get(self.wp, 0.0)
+                self.wp = (self.wp + 1) % len(self.route)
             else:
                 self.person[0] += dx / d * stepl
                 self.person[1] += dy / d * stepl
@@ -659,7 +877,12 @@ class FakeRover(Node):
 
         # wanted velocity
         want = (0.0, 0.0)
-        if self.mode == 'manual' and now - self.cmd_time < CMD_TIMEOUT:
+        if self.backup_left > 0.0:
+            self.backup_left -= dt
+            want = self.escape
+            if self.backup_left <= 0.0 and self.target:
+                self.navigate(*self.target)            # plan again from the new pose
+        elif self.mode == 'manual' and now - self.cmd_time < CMD_TIMEOUT:
             want = self.cmd
         elif self.path:
             cmd = self.follow_path(dt)
@@ -672,6 +895,8 @@ class FakeRover(Node):
                 want = cmd
         self.v = ramp(self.v, max(-0.2, min(self.limit(0), want[0])), ACCEL * dt, DECEL * dt)
         self.w = ramp(self.w, max(-self.limit(2), min(self.limit(2), want[1])), TURN_ACCEL * dt, TURN_ACCEL * dt)
+        if self.backup_left > 0.0:
+            self.w = self.escape[1]                   # blocked turn: stop it at once
 
         x, y, yaw = self.pose
         nyaw = yaw + self.w * dt
@@ -681,6 +906,14 @@ class FakeRover(Node):
             self.v = 0.0
             if not self.collides(x, y, nyaw):
                 self.pose = [x, y, nyaw]
+            elif self.backup_left > 0.0:
+                self.backup_left = 0.0                 # escape blocked as well: give up
+            elif self.w != 0.0 and self.mode != 'manual':
+                # cannot turn on the spot next to a wall: get free first (like Nav2's
+                # backup recovery), then plan again
+                move = self.escape_move(self.w)
+                if move:
+                    self.escape, self.backup_left = move[:2], move[2]
         else:
             self.pose = [nx, ny, nyaw]
 
@@ -713,7 +946,7 @@ class FakeRover(Node):
         scan.scan_time = 0.2
         legs = [(self.person[0] + 0.12 * math.cos(a), self.person[1] + 0.12 * math.sin(a), 0.08)
                 for a in (yaw + math.pi / 2, yaw - math.pi / 2)]
-        circles = DYNAMIC + legs
+        circles = self.dynamic + legs
         ranges = []
         for k in range(n):
             a = yaw + scan.angle_min + k * scan.angle_increment
@@ -777,6 +1010,11 @@ class FakeRover(Node):
 
 
 def main():
+    global MAP, RES, ORIGIN, SIM_MAP_FILE
+    SIM_MAP_FILE = map_path(os.environ.get('SIM_MAP', ''))
+    if SIM_MAP_FILE:
+        MAP = load_map(SIM_MAP_FILE)
+        RES, ORIGIN = MAP[0], MAP[1]
     rclpy.init()
     params = param_nodes()
     node = FakeRover()
