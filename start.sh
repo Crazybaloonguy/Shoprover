@@ -1,11 +1,11 @@
 #!/bin/bash
 #
 # Startet den Shoprover: LiDAR, Antrieb, Nav2 und die Fernsteuerung für den
-# Web-Leitstand (mode_manager, loop_node, config_server).
+# Web-Leitstand (mode_manager, config_server).
 #
 #   ./start.sh                 # alles
 #   ./start.sh jazzy           # ROS-Distro vorgeben
-#   CONTROL=0 ./start.sh       # ohne Fernsteuerung (UWB/Loop von Hand starten)
+#   CONTROL=0 ./start.sh       # ohne Fernsteuerung (UWB von Hand starten)
 #   INITIAL_MODE=uwb UWB_FOLLOW_MODE=hybrid ./start.sh   # gleich losfolgen
 #   NAV2=rpp ./start.sh        # Regulated Pure Pursuit statt MPPI (nav2_amcl_new.yaml)
 #   MAP=shoprover ./start.sh   # andere Karte aus map/ (Standard: semcon)
@@ -16,9 +16,9 @@
 # holt er über die Zenoh-Bridge, die als eigener Dienst auf dem Pi läuft (install.sh,
 # systemctl status zenoh-bridge-ros2dds) – start.sh muss dafür nichts tun.
 #
-# Modi (Stopp, Manuell, UWB folgen, Loop) werden im Web-Leitstand gewählt oder mit
-#   ros2 topic pub --once /rover/set_mode std_msgs/String "data: loop"
-# uwb.launch.py und loop.launch.py NICHT zusätzlich von Hand starten, solange
+# Modi (Stopp, Manuell, UWB folgen) werden im Web-Leitstand gewählt oder mit
+#   ros2 topic pub --once /rover/set_mode std_msgs/String "data: uwb"
+# uwb.launch.py NICHT zusätzlich von Hand starten, solange
 # CONTROL=1: der mode_manager startet und beendet sie.
 
 # Ordner des Skripts = Repo-Root
@@ -77,8 +77,8 @@ source "/opt/ros/$ROS_DISTRO/setup.bash"
 source "$WS/install/setup.bash"
 
 # Beim Beenden (Strg+C oder systemctl stop) alle Launches sauber mitbeenden: zuerst die
-# Fernsteuerung (der mode_manager beendet ein laufendes uwb.launch.py, der loop_node bricht
-# die Fahrt ab, solange Nav2 noch läuft), dann den Rest. Was nach 15 s noch läuft, wird hart
+# Fernsteuerung (der mode_manager beendet ein laufendes uwb.launch.py, solange Nav2 noch
+# läuft), dann den Rest. Was nach 15 s noch läuft, wird hart
 # beendet. Hintergrundprozesse eines Skripts ignorieren SIGINT von sich aus, darum
 # bekommt jeder Launch das Signal gezielt über seine PID.
 PIDS=()
@@ -118,14 +118,12 @@ ros2 launch controller_package nav2.launch.py \
   map:="$MAP_FILE" &
 PIDS+=($!)
 
-# Fernsteuerung: mode_manager (Moduswechsel), loop_node (wartet auf "start"),
-# config_server (Einstellungen aus dem Web-Leitstand, schreibt nach config/)
+# Fernsteuerung: mode_manager (Moduswechsel) und config_server (Einstellungen aus dem Web-Leitstand, schreibt nach config/)
 if [ "$CONTROL" = "1" ]; then
     sleep 5
     ros2 launch controller_package rover_control.launch.py \
       config_dir:="$CONFIG" \
       nav2_params_file:="$NAV2_PARAMS" \
-      points_file:="$CONFIG/loop_points.yaml" \
       initial_mode:="$INITIAL_MODE" \
       uwb_follow_mode:="$UWB_FOLLOW_MODE" &
     PIDS+=($!)

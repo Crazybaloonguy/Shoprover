@@ -14,14 +14,11 @@ REST:
   GET /                 web page (3D), /2d/ the older 2D page
 
 Control (POST, JSON body; off with CONTROL=0):
-  /api/mode         {"mode": "idle|manual|loop|uwb", "follow_mode"?: "navigate|following|hybrid"}
+  /api/mode         {"mode": "idle|manual|uwb", "follow_mode"?: "navigate|following|hybrid"}
                     -> rover/set_mode (controller_package mode_manager)
   /api/cmd_vel      {"vx": m/s, "wz": rad/s}  manual driving, only in the mode manual;
                     sent again every 0.1 s, zero after CMD_TIMEOUT without a new command
   /api/stop         stop everything: mode idle, zero velocity, all Nav2 goals canceled
-  /api/checkpoints  {"points": [{"name", "x", "y", "yaw"?, "wait"?}], "wait"?}
-                    -> loop/set_checkpoints (loop_node saves them)
-  /api/loop         {"command": "start|stop|restart"} -> loop/command
   /api/goal         {"x", "y", "yaw"}  -> goal_pose (Nav2 drives there once)
   /api/initialpose  {"x", "y", "yaw"}  -> initialpose (AMCL, like "2D Pose Estimate")
 
@@ -47,7 +44,7 @@ import tf2_ros
 
 from action_msgs.msg import GoalStatusArray
 from action_msgs.srv import CancelGoal
-from geometry_msgs.msg import PoseArray, PoseStamped, PoseWithCovarianceStamped, Twist, TwistStamped
+from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist, TwistStamped
 from nav_msgs.msg import OccupancyGrid, Odometry
 from nav_msgs.msg import Path as PathMsg
 from sensor_msgs.msg import LaserScan
@@ -76,16 +73,10 @@ TOPICS = {
     'uwb_status': env('TOPIC_UWB_STATUS', '/uwb/status'),
     'nav_status': env('TOPIC_NAV_STATUS', '/navigate_to_pose/_action/status'),
     'follow_status': env('TOPIC_FOLLOW_STATUS', '/follow_object/_action/status'),
-    'loop_points': env('TOPIC_LOOP_POINTS', '/loop/checkpoints'),
-    'loop_current': env('TOPIC_LOOP_CURRENT', '/loop/current'),
-    'loop_status': env('TOPIC_LOOP_STATUS', '/loop/status'),
-    'loop_json': env('TOPIC_LOOP_JSON', '/loop/checkpoints_json'),
     'rover_mode': env('TOPIC_MODE', '/rover/mode'),
     # control (out)
     'set_mode': env('TOPIC_SET_MODE', '/rover/set_mode'),
     'cmd_vel': env('TOPIC_CMD_VEL', '/cmd_vel_nav'),
-    'loop_set': env('TOPIC_LOOP_SET', '/loop/set_checkpoints'),
-    'loop_cmd': env('TOPIC_LOOP_CMD', '/loop/command'),
     'goal_out': env('TOPIC_GOAL_OUT', '/goal_pose'),
     'initialpose': env('TOPIC_INITIALPOSE', '/initialpose'),
     # settings (config_server on the rover)
@@ -224,10 +215,6 @@ class WebBridge(Node):
         self.create_subscription(GoalStatusArray, TOPICS['nav_status'], self.store('nav_status'), STREAM)
         self.create_subscription(GoalStatusArray, TOPICS['follow_status'],
                                  self.store('follow_status'), STREAM)
-        self.create_subscription(PoseArray, TOPICS['loop_points'], self.store('loop_points'), LATCHED)
-        self.create_subscription(PoseStamped, TOPICS['loop_current'], self.store('loop_current'), LATCHED)
-        self.create_subscription(String, TOPICS['loop_status'], self.store('loop_status'), LATCHED)
-        self.create_subscription(String, TOPICS['loop_json'], self.store('loop_json'), LATCHED)
         self.create_subscription(String, TOPICS['rover_mode'], self.store('rover_mode'), LATCHED)
         self.create_subscription(String, TOPICS['config_params'], self.store('config_params'), LATCHED)
         self.create_subscription(String, TOPICS['config_files'], self.store('config_files'), LATCHED)
@@ -237,8 +224,6 @@ class WebBridge(Node):
         self.pub_mode = self.create_publisher(String, TOPICS['set_mode'], 10)
         self.pub_cmd = self.create_publisher(TwistStamped if CMD_VEL_STAMPED else Twist,
                                              TOPICS['cmd_vel'], 10)
-        self.pub_loop_set = self.create_publisher(String, TOPICS['loop_set'], 10)
-        self.pub_loop_cmd = self.create_publisher(String, TOPICS['loop_cmd'], 10)
         self.pub_goal = self.create_publisher(PoseStamped, TOPICS['goal_out'], 10)
         self.pub_initialpose = self.create_publisher(PoseWithCovarianceStamped,
                                                      TOPICS['initialpose'], 10)
@@ -373,8 +358,8 @@ class WebBridge(Node):
         """Handles a POST from the page. Returns (http code, message)."""
         if path == '/api/mode':
             mode = str(body.get('mode', ''))
-            if mode not in ('idle', 'manual', 'loop', 'uwb'):
-                return 400, 'mode: idle, manual, loop or uwb'
+            if mode not in ('idle', 'manual', 'uwb'):
+                return 400, 'mode: idle, manual or uwb'
             follow = body.get('follow_mode')
             if follow:
                 mode += ':' + str(follow)
@@ -393,28 +378,7 @@ class WebBridge(Node):
                 self.cmd = None
             self.pub_cmd.publish(self.twist(0.0, 0.0))
             self.pub_mode.publish(String(data='idle'))
-            self.pub_loop_cmd.publish(String(data='stop'))
             self.cancel_goals()
-            return 200, 'ok'
-        if path == '/api/checkpoints':
-            points = []
-            for i, p in enumerate(body.get('points') or []):
-                entry = {'name': str(p.get('name') or f'P{i + 1}'),
-                         'x': round(float(p['x']), 3), 'y': round(float(p['y']), 3)}
-                for key in ('yaw', 'wait'):
-                    if p.get(key) is not None:
-                        entry[key] = float(p[key])
-                points.append(entry)
-            data = {'points': points}
-            if body.get('wait') is not None:
-                data['wait'] = float(body['wait'])
-            self.pub_loop_set.publish(String(data=json.dumps(data)))
-            return 200, 'ok'
-        if path == '/api/loop':
-            command = str(body.get('command', ''))
-            if command not in ('start', 'stop', 'restart'):
-                return 400, 'command: start, stop or restart'
-            self.pub_loop_cmd.publish(String(data=command))
             return 200, 'ok'
         if path == '/api/config/set':
             data = {'key': str(body['key']), 'value': float(body['value']),
@@ -530,40 +494,6 @@ class WebBridge(Node):
                         entry['dist'] = math.hypot(x - robot['x'], y - robot['y'])
                     state[key] = entry
 
-        # loop checkpoints (controller_package loop_node)
-        state['loop'] = None
-        points = self.msgs.get('loop_points')
-        loop_json = self.msgs.get('loop_json')
-        status = self.msgs.get('loop_status')
-        if loop_json is not None:
-            try:
-                data = json.loads(loop_json.data)
-            except ValueError:
-                data = None
-            tf = to_fixed(data.get('frame_id', FIXED_FRAME)) if data else None
-            if data is not None and tf is not None:
-                items = data.get('points') or []
-                state['loop'] = {
-                    'points': [[round(v, 3) for v in apply(tf, p['x'], p['y'])] for p in items],
-                    'items': items, 'frame_id': data.get('frame_id'),
-                    'wait': data.get('wait'), 'running': data.get('running'),
-                    'current': data.get('index'), 'record': data.get('record'),
-                    'status': status.data if status is not None else None}
-                points = None                      # done
-        if points is not None and points.poses:
-            tf = to_fixed(points.header.frame_id)
-            if tf is not None:
-                pts = [[round(v, 3) for v in apply(tf, p.position.x, p.position.y)]
-                       for p in points.poses]
-                current = None
-                cur = self.msgs.get('loop_current')
-                if cur is not None:
-                    cx, cy = apply(tf, cur.pose.position.x, cur.pose.position.y)
-                    best = min(range(len(pts)), key=lambda i: math.hypot(pts[i][0] - cx, pts[i][1] - cy))
-                    current = best if math.hypot(pts[best][0] - cx, pts[best][1] - cy) < 0.05 else None
-                state['loop'] = {'points': pts, 'current': current,
-                                 'status': status.data if status is not None else None}
-
         # mode (controller_package mode_manager)
         state['rover_mode'] = self.rover_mode()
         state['control'] = CONTROL
@@ -582,7 +512,7 @@ class WebBridge(Node):
             state['costmap'] = self.costmap_meta
         state['topics'] = {TOPICS.get(k, k): self.age(k) for k in
                            ('map', 'costmap', 'scan', 'odom', 'plan', 'local_plan',
-                            'goal', 'tag', 'uwb_status', 'nav_status', 'rover_mode', 'loop_json',
+                            'goal', 'tag', 'uwb_status', 'nav_status', 'rover_mode',
                             'config_params')}
         state['topics']['TF ' + fixed + ' → ' + BASE_FRAME] = 0.0 if robot_tf is not None else None
         data = json.dumps(state, separators=(',', ':')).encode()

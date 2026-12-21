@@ -2,10 +2,9 @@
 
 Eine **3D-Webseite** (three.js), mit der man den Shoprover live **sieht und steuert** – schöner als RViz und auf jedem Gerät mit Browser (Laptop am Beamer, Tablet, Handy):
 
-- **3D-Szene**: Karte mit hochgezogenen Wänden, der Rover als 3D-Modell aus `3dModels/Shoprover/ShoproverrahmenSTL.stl` (mit Rädern, LiDAR und den UWB-Gehäusen aus `3dModels/UWB/`), LiDAR-Punkte, geplanter Weg, nächste Fahrbewegung, Ziel, Person mit UWB-Tag, Loop-Checkpoints, optional Costmap
-- **Modus wechseln**: Stopp · Manuell · UWB folgen (navigate / hybrid / following) · Loop
+- **3D-Szene**: Karte mit hochgezogenen Wänden, der Rover als 3D-Modell aus `3dModels/Shoprover/ShoproverrahmenSTL.stl` (mit Rädern, LiDAR und den UWB-Gehäusen aus `3dModels/UWB/`), LiDAR-Punkte, geplanter Weg, nächste Fahrbewegung, Ziel, Person mit UWB-Tag, optional Costmap
+- **Modus wechseln**: Stopp · Manuell · UWB folgen (navigate / hybrid / following)
 - **Manuell fahren**: Joystick auf dem Bildschirm (Touch) oder `W A S D` / Pfeiltasten
-- **Checkpoints setzen**: auf den Boden klicken, Punkte ziehen, umbenennen, löschen, „An Rover senden“ (wird auf dem Rover in `config/loop_points.yaml` gespeichert), Loop starten/anhalten
 - **Ziel anfahren** und **Startpose setzen** (wie „Nav2 Goal“ / „2D Pose Estimate“ in RViz)
 - **STOPP**-Knopf (oder Leertaste): Modus Stopp, Geschwindigkeit 0, alle Nav2-Ziele abgebrochen
 - Kamera: Verfolgen · Draufsicht · Frei; Telemetrie und Datenquellen rechts
@@ -30,7 +29,7 @@ Danach im Browser öffnen: **http://localhost:8080** (bzw. `http://<IP-des-Rechn
 flowchart LR
     subgraph Rover["Shoprover (ROS 2 Jazzy)"]
         T["/map /scan /tf /plan /local_plan<br/>/goal_update /uwb/tag_pose ..."]
-        M["mode_manager + loop_node<br/>(rover_control.launch.py)"]
+        M["mode_manager<br/>(rover_control.launch.py)"]
     end
     subgraph C["Docker-Container shoprover-web-demo"]
         N["web_bridge.py<br/>ROS-2-Node + HTTP-Server"]
@@ -41,14 +40,14 @@ flowchart LR
     T -- "DDS (ROS 2)" --> N
     F -. "DDS" .-> N
     N -- "REST /api/state<br/>/api/map.png" --> B
-    B -- "POST /api/mode, /api/cmd_vel,<br/>/api/checkpoints ..." --> N
-    N -- "/rover/set_mode, /cmd_vel_nav,<br/>/loop/set_checkpoints ..." --> M
+    B -- "POST /api/mode, /api/cmd_vel,<br/>/api/goal ..." --> N
+    N -- "/rover/set_mode, /cmd_vel_nav,<br/>/goal_pose ..." --> M
     S --> B
 ```
 
 - `app/web_bridge.py` ist ein normaler **ROS-2-Node** (rclpy). Er abonniert die Topics, rechnet über TF alles in den Frame `map` um und bietet einen kleinen **REST**-Server an. Die Umrechnung passiert im Node, deshalb braucht der Browser kein ROS (kein rosbridge, kein TF im Browser).
 - `app/static/` ist die Webseite (three.js liegt in `static/vendor/`, kein Internet nötig). Sie fragt `/api/state` fünfmal pro Sekunde ab und schickt Befehle per `POST`.
-- Auf dem Rover schaltet der **`mode_manager`** (controller_package) zwischen den Modi um: Er startet und beendet `uwb.launch.py` als eigenen Prozess und sagt dem `loop_node`, ob er fahren soll. So sendet immer nur einer Ziele an Nav2.
+- Auf dem Rover schaltet der **`mode_manager`** (controller_package) zwischen den Modi um: Er startet und beendet `uwb.launch.py` als eigenen Prozess und bricht beim Wechsel laufende Nav2-Ziele ab. So sendet immer nur einer Ziele an Nav2.
 - `app/fake_rover.py` simuliert den Rover mit denselben Topics und Modi wie das echte System (nur mit `SIM=1`).
 
 ## Leitstand auf dem PC (empfohlen)
@@ -58,7 +57,7 @@ Der Pi ist mit Nav2, LiDAR und UWB schon gut ausgelastet. Deshalb läuft der Web
 ```mermaid
 flowchart LR
     subgraph Pi["Raspberry Pi"]
-        R["start.sh: Nav2, LiDAR, UWB,<br/>mode_manager, loop_node, config_server"] <-- DDS --> Z1["zenoh-bridge-ros2dds<br/>(Dienst, :7447)"]
+        R["start.sh: Nav2, LiDAR, UWB,<br/>mode_manager, config_server"] <-- DDS --> Z1["zenoh-bridge-ros2dds<br/>(Dienst, :7447)"]
     end
     subgraph PC["PC (Docker)"]
         Z2["zenoh-bridge-ros2dds<br/>(Client)"] <-- "DDS (nur im Container)" --> W["web_bridge.py"]
@@ -89,10 +88,9 @@ Im Fenster **Einstellungen** stellt man den Rover live ein, ohne Terminal auf de
 |---|---|---|
 | **Fahren** | Fahrgeschwindigkeit, Höchstgeschwindigkeit und Drehrate (Smoother), Drehen auf der Stelle (bei MPPI: `FollowPath.vx_max` und `wz_max` statt `desired_linear_vel` und `rotate_to_heading_angular_vel`), Zieltoleranz, Sicherheitsabstand Planer/Controller (`inflation_radius`), Bremszeit des Collision Monitors | **sofort** am laufenden Nav2 |
 | **UWB folgen** | Ziel vor der Person, Anhalten bei Abstand, neues Ziel ab Bewegung, Ziel-Takt, Abstand Following Server | beim **nächsten Start** von „UWB folgen“ (Knopf „neu starten“) |
-| **Loop** | Wartezeit vor neuem Versuch, Versuche bis zum Überspringen | **sofort** |
 | **Dateien** | alle `*.yaml` in `config/` im Editor (z. B. `nav2_mppi.yaml` komplett) | beim nächsten Start von `start.sh` bzw. des Modus |
 
-- Mit dem Haken „Auch in die Datei schreiben“ (Standard) bleibt ein Wert nach einem Neustart erhalten. Nav2-Werte landen in der Datei, die `start.sh` an Nav2 gibt (Standard `config/nav2_mppi.yaml`, mit `NAV2=rpp` `config/nav2_amcl_new.yaml`), UWB- und Loop-Werte in `config/rover_params.yaml`.
+- Mit dem Haken „Auch in die Datei schreiben“ (Standard) bleibt ein Wert nach einem Neustart erhalten. Nav2-Werte landen in der Datei, die `start.sh` an Nav2 gibt (Standard `config/nav2_mppi.yaml`, mit `NAV2=rpp` `config/nav2_amcl_new.yaml`), UWB-Werte in `config/rover_params.yaml`.
 - Geändert wird nur die eine Zeile, Kommentare bleiben erhalten. Die alte Fassung liegt als `<datei>.bak` daneben (nicht im Git).
 - Grenzen (z. B. Fahrgeschwindigkeit 0,1 … 1,0 m/s) prüft der Pi. Der Editor speichert nur gültiges YAML.
 - Welche Werte es gibt, steht in `PARAMS` in `config_server.py`. Weitere Werte dort eintragen.
@@ -120,10 +118,10 @@ Die Fernsteuerung von Hand (auf dem Rover, Nav2 läuft):
 
 ```bash
 ros2 launch controller_package rover_control.launch.py
-# Optionen: initial_mode:=idle|manual|loop|uwb  uwb_follow_mode:=navigate|hybrid|following
+# Optionen: initial_mode:=idle|manual|uwb  uwb_follow_mode:=navigate|hybrid|following
 ```
 
-`uwb.launch.py` und `loop.launch.py` dann **nicht** von Hand starten, das macht der `mode_manager` beim Moduswechsel. Ohne `rover_control.launch.py` zeigt die Seite trotzdem alles an und man kann manuell fahren; nur die Modus-Knöpfe haben dann keine Wirkung.
+`uwb.launch.py` dann **nicht** von Hand starten, das macht der `mode_manager` beim Moduswechsel. Ohne `rover_control.launch.py` zeigt die Seite trotzdem alles an und man kann manuell fahren; nur die Modus-Knöpfe haben dann keine Wirkung.
 
 > **Achtung:** Die Seite hat keine Anmeldung. Wer sie im WLAN öffnen kann, kann den Rover fahren lassen. Nur in einem eigenen WLAN betreiben, sonst `CONTROL=0` setzen (nur anschauen).
 
@@ -155,14 +153,11 @@ Stoppen: `docker compose down`
 | `TOPIC_UWB_STATUS` | `/uwb/status` | UWB-Zustand |
 | `TOPIC_NAV_STATUS` | `/navigate_to_pose/_action/status` | Status der Navigation |
 | `TOPIC_FOLLOW_STATUS` | `/follow_object/_action/status` | Status des Following Servers |
-| `TOPIC_LOOP_POINTS` / `TOPIC_LOOP_CURRENT` / `TOPIC_LOOP_STATUS` | `/loop/checkpoints` / `/loop/current` / `/loop/status` | Checkpoints des Loop-Modus (`controller_package loop_node`), nummeriert auf der Karte, der aktuelle hervorgehoben |
-| `TOPIC_LOOP_JSON` | `/loop/checkpoints_json` | Checkpoints mit Namen, Wartezeit, läuft/steht (vom `loop_node`) |
 | `TOPIC_MODE` / `TOPIC_SET_MODE` | `/rover/mode` / `/rover/set_mode` | Modus lesen / setzen (`mode_manager`) |
 | `TOPIC_CMD_VEL` | `/cmd_vel_nav` | Manuelles Fahren. Geht wie die Befehle des Nav2-Controllers durch `velocity_smoother` und `collision_monitor` (Hindernisstopp bleibt aktiv) |
 | `CMD_VEL_STAMPED` | `1` | `TwistStamped` senden (Nav2 mit `enable_stamped_cmd_vel: true`), `0` = `Twist` |
 | `MAX_VX` / `MAX_WZ` | `0.5` / `1.0` | Höchstgeschwindigkeit beim manuellen Fahren (m/s, rad/s) |
 | `CMD_TIMEOUT` | `0.5` | s ohne neuen Joystick-Befehl, dann wird angehalten (z. B. WLAN weg) |
-| `TOPIC_LOOP_SET` / `TOPIC_LOOP_CMD` | `/loop/set_checkpoints` / `/loop/command` | Checkpoints senden / Loop starten und anhalten |
 | `TOPIC_GOAL_OUT` / `TOPIC_INITIALPOSE` | `/goal_pose` / `/initialpose` | Ziel anfahren / Startpose setzen |
 | `CANCEL_ACTIONS` | `navigate_to_pose,follow_object` | Actions, deren Ziele STOPP abbricht |
 | `CONTROL` | `1` | `0` = nur anschauen, alle Steuerbefehle gesperrt (z. B. für ein öffentliches Display) |
@@ -182,7 +177,7 @@ docker compose -f docker-compose.sim.yml down     # stoppen
 
 Läuft auch unter Docker Desktop auf Windows. Die Simulation nutzt `ROS_DOMAIN_ID=42` und nur localhost, sie stört also keinen echten Rover im selben Netz. Simuliert werden: ein Markt mit drei Regalreihen, ein Einkaufswagen, ein anderer Kunde und eine Person, die die Gänge abläuft und an manchen Regalen stehen bleibt.
 
-Alle Modi gehen auch in der Simulation: UWB folgen (Startmodus, `SIM_INITIAL_MODE`), Loop mit vier vorgegebenen Checkpoints, manuell fahren, Ziel anfahren, Startpose setzen. Statt Nav2 plant ein kleiner A*-Planer den Weg, mit denselben Grenzen wie die echte Konfiguration (0,5 m/s, 1,6 m Abstand zur Person). Fährt der Rover gegen ein Hindernis, hält er an (wie der `collision_monitor`). Checkpoints der Simulation liegen nur im Speicher.
+Alle Modi gehen auch in der Simulation: UWB folgen (Startmodus, `SIM_INITIAL_MODE`), manuell fahren, Ziel anfahren, Startpose setzen. Statt Nav2 plant ein kleiner A*-Planer den Weg, mit denselben Grenzen wie die echte Konfiguration (0,5 m/s, 1,6 m Abstand zur Person). Fährt der Rover gegen ein Hindernis, hält er an (wie der `collision_monitor`).
 
 `app/static/` ist in den Container eingebunden: Änderungen an der Webseite wirken nach F5 ohne Neubau.
 
@@ -197,11 +192,9 @@ SIM_MAP=semcon docker compose -f docker-compose.sim.yml up -d
 | Variable | Standard | Bedeutung |
 |---|---|---|
 | `SIM_MAP` | leer | Name einer Karte in `map/` (`semcon`, `shoprover`) oder Pfad zu einer `.yaml` im Container; leer = Supermarkt |
-| `SIM_CHECKPOINTS` | `/shoprover/config/loop_points.yaml` | Checkpoints für diese Karte |
 | `SIM_NAV2` | `/shoprover/config/nav2_mppi.yaml` | Nav2-Datei des Rovers: Geschwindigkeit, Drehrate, Beschleunigung, Inflation, Footprint und Zieltoleranz der Simulation kommen von dort (MPPI: `vx_max`, `wz_max`, `ax_max`, `az_max`). Für RPP `/shoprover/config/nav2_amcl_new.yaml` |
 
-- **Checkpoints:** aus `config/loop_points.yaml`, wenn dort Punkte stehen und alle auf freier Fläche der Karte liegen. Sonst wählt die Simulation selbst 4 weit auseinanderliegende, erreichbare Punkte (`P1` … `P4`) und schreibt sie ins Log (`docker logs`).
-- **Person:** läuft die Runde über die Checkpoints (Weg per A*) und bleibt an jedem 3 s stehen. **Rover** startet am ersten Checkpoint.
+- **Person:** die Simulation wählt selbst 4 weit auseinanderliegende, erreichbare Stopps (`P1` … `P4`, stehen im Log: `docker logs`). Die Person läuft die Runde darüber (Weg per A*) und bleibt an jedem 3 s stehen. **Rover** startet am ersten Stopp.
 - Unbekannte Bereiche der Karte (grau) gelten als Wand. Einkaufswagen und anderer Kunde gibt es nur im Supermarkt.
 - Neue Karte: `.yaml` und `.pgm` nach `map/` legen und den Container mit dem neuen `SIM_MAP` neu starten, ein Neubau ist nicht nötig.
 
@@ -213,11 +206,9 @@ SIM_MAP=semcon docker compose -f docker-compose.sim.yml up -d
 | `GET /api/map.png` | Karte als PNG (obere Zeile = größtes y) |
 | `GET /api/costmap.png` | Costmap als transparentes PNG |
 | `GET /api/health` | `ok` |
-| `POST /api/mode` | `{"mode": "idle\|manual\|loop\|uwb", "follow_mode": "navigate\|hybrid\|following"}` |
+| `POST /api/mode` | `{"mode": "idle\|manual\|uwb", "follow_mode": "navigate\|hybrid\|following"}` |
 | `POST /api/cmd_vel` | `{"vx": 0.3, "wz": 0.0}` – nur im Modus `manual`, alle 0,1 s senden |
 | `POST /api/stop` | alles anhalten |
-| `POST /api/checkpoints` | `{"points": [{"name": "Kasse", "x": 1.2, "y": -0.5, "yaw": 1.57, "wait": 5}]}` (`yaw`, `wait` optional) |
-| `POST /api/loop` | `{"command": "start\|stop\|restart"}` |
 | `POST /api/goal`, `POST /api/initialpose` | `{"x": 3.0, "y": 1.0, "yaw": 0.0}` im Frame `map` |
 | `GET /api/config` | Einstellungen: `{key: {label, unit, min, max, step, live, saved, file, applies}}` |
 | `GET /api/config/files` | `{"dir": ..., "files": {name: Inhalt}}` aller YAML-Dateien in `config/` |
@@ -249,7 +240,7 @@ Auszug aus `/api/state` (alle Koordinaten in m im Frame `frame`):
 | PC: „nicht erreichbar, neuer Versuch“ im Log (`docker logs shoprover-web-pc`) | Läuft die Bridge auf dem Pi (`systemctl status zenoh-bridge-ros2dds`)? Stimmt `ROVER_HOST`? Port 7447 frei (Firewall auf dem Pi)? `ZENOH_LOG=info` für Details |
 | PC: verbunden, aber ein Topic „fehlt“ | Steht es in `config/zenoh_bridge_pi.json5` unter `allow`? Neue Topics dort eintragen, dann `sudo systemctl restart zenoh-bridge-ros2dds` |
 | Einstellungen: „config_server nicht erreichbar“ | Läuft `start.sh` mit `CONTROL=1` (Standard)? `ros2 node list` auf dem Pi zeigt `/config_server`? |
-| Einstellung „Node läuft nicht“ | Der Node (z. B. `loop_node`, Nav2) läuft gerade nicht. Der Wert wird trotzdem gespeichert und gilt beim nächsten Start |
+| Einstellung „Node läuft nicht“ | Der Node (z. B. `uwb_node`, Nav2) läuft gerade nicht. Der Wert wird trotzdem gespeichert und gilt beim nächsten Start |
 | Seite zeigt „verbunden, kein Rover“ | `ROS_DOMAIN_ID` gleich wie auf dem Rover? Läuft der Container mit `network_mode: host` unter Linux? |
 | Topics in der Liste „fehlt“ | `docker exec -it shoprover-web-demo bash -c "source /opt/ros/jazzy/setup.bash && ros2 topic list"` – sind die Topics im Container sichtbar? Topic-Namen ggf. per Umgebungsvariable anpassen. |
 | Kein Pfad sichtbar | Nav2 veröffentlicht `/plan` nur während einer Navigation. Welche Topic die „nächste Fahrbewegung“ liefert, hängt vom Controller ab: mit `ros2 topic list | grep -i plan` nachsehen und `TOPIC_LOCAL_PLAN` setzen. |

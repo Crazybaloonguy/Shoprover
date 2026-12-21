@@ -2,26 +2,24 @@
 Mode manager: switches the rover between its driving modes at runtime
 (from the web page or the command line), so only one of them sends goals.
 
-    ros2 launch controller_package rover_control.launch.py     # mode_manager + loop_node
-    ros2 topic pub --once /rover/set_mode std_msgs/String "data: loop"
+    ros2 launch controller_package rover_control.launch.py     # mode_manager + config_server
+    ros2 topic pub --once /rover/set_mode std_msgs/String "data: uwb"
 
 Modes:
     idle     nothing drives; running Nav2 goals are canceled
     manual   like idle, the web page drives with cmd_vel (joystick)
-    loop     loop_node drives its checkpoints ("start"/"stop" on loop/command)
     uwb      follow the person with the UWB tag: uwb_command is started as a
              process of its own (ros2 launch uwb_package uwb.launch.py) and
              ended with Ctrl+C (SIGINT) when the mode is left. "uwb:hybrid",
              "uwb:following" or "uwb:navigate" choose follow_mode.
 
-Every switch first ends the old mode (loop stopped, UWB process ended, all
+Every switch first ends the old mode (UWB process ended, all
 goals of cancel_actions canceled), then starts the new one.
 
 Topics:
-    rover/set_mode  std_msgs/String  in: "idle" | "manual" | "loop" | "uwb[:follow_mode]"
+    rover/set_mode  std_msgs/String  in: "idle" | "manual" | "uwb[:follow_mode]"
     rover/mode      std_msgs/String  out, latched, JSON:
                     {"mode", "follow_mode", "state": starting|running|stopping|error, "detail", "since"}
-    loop/command    std_msgs/String  out, to loop_node
 
 Parameters:
     initial_mode     mode after start (default idle)
@@ -51,7 +49,7 @@ from std_msgs.msg import String
 
 LATCHED = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                      durability=DurabilityPolicy.TRANSIENT_LOCAL)
-MODES = ('idle', 'manual', 'loop', 'uwb')
+MODES = ('idle', 'manual', 'uwb')
 FOLLOW_MODES = ('navigate', 'following', 'hybrid')
 
 
@@ -74,7 +72,6 @@ class ModeManager(Node):
         self.pending = None           # (mode, follow_mode) waiting for the UWB process to end
 
         self.pub_mode = self.create_publisher(String, 'rover/mode', LATCHED)
-        self.pub_loop = self.create_publisher(String, 'loop/command', 10)
         self.cancel_clients = [self.create_client(CancelGoal, f'{name}/_action/cancel_goal')
                                for name in self.get_parameter('cancel_actions').value]
         self.create_subscription(String, 'rover/set_mode', self.on_set_mode, 10)
@@ -115,8 +112,6 @@ class ModeManager(Node):
         self.get_logger().info(f'switching {self.mode} -> {mode}')
 
         # end the old mode
-        if self.mode == 'loop':
-            self.pub_loop.publish(String(data='stop'))
         self.cancel_goals()
         self.mode, self.follow_mode, self.since = mode, follow, time.time()
         if self.proc is not None:
@@ -129,10 +124,7 @@ class ModeManager(Node):
     def enter(self):
         """Start self.mode (the old one has ended)."""
         self.pending = None
-        if self.mode == 'loop':
-            self.pub_loop.publish(String(data='start'))
-            self.set_state('running', 'loop_node started')
-        elif self.mode == 'uwb':
+        if self.mode == 'uwb':
             command = self.get_parameter('uwb_command').value.format(follow_mode=self.follow_mode)
             try:
                 self.proc = subprocess.Popen(shlex.split(command), start_new_session=True)
@@ -186,8 +178,6 @@ class ModeManager(Node):
             self.set_state('error', f'UWB process ended by itself (exit code {code}), see its log')
 
     def shutdown(self):
-        if self.mode == 'loop':
-            self.pub_loop.publish(String(data='stop'))
         if self.proc is not None:
             self.end_process()
             # ros2 launch sends SIGTERM after 5 s: finish before, or the UWB process is orphaned
@@ -203,7 +193,7 @@ class ModeManager(Node):
 def main(args=None):
     # start.sh starts the launches in the background, where SIGINT arrives ignored and
     # Python raises no KeyboardInterrupt: take Ctrl+C and SIGTERM (systemctl stop) ourselves,
-    # so shutdown() still ends a running UWB/loop process
+    # so shutdown() still ends a running UWB process
     signal.signal(signal.SIGINT, signal.default_int_handler)
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)

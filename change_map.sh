@@ -7,8 +7,7 @@
 #   ./change_map.sh /pfad/zu/karte.yaml
 #
 # Danach die Startpose neu setzen (Web-Leitstand "Startpose" oder RViz "2D Pose Estimate"),
-# sonst sucht AMCL den Rover an der alten Stelle. Loop-Checkpoints (config/loop_points.yaml)
-# gehören zu einer Karte: nach dem Wechsel neu setzen.
+# sonst sucht AMCL den Rover an der alten Stelle.
 # Für den nächsten Start dieselbe Karte: MAP=<name> ./start.sh
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

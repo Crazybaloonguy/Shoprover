@@ -2,7 +2,7 @@
 
 Kurzanleitung für den Betrieb: Rover einschalten, Software auf dem Raspberry Pi starten, Web-Leitstand auf dem PC öffnen. Einmalige Installation und Hardware: [Build.md](Build.md).
 
-**Auf dem Pi läuft:** LiDAR, Antrieb, Nav2 mit **MPPI** (`config/nav2_mppi.yaml`), AMCL mit einer Karte aus `map/`, Fernsteuerung (`mode_manager`, `loop_node`, `config_server`). Die Zenoh-Bridge läuft dort als Dienst.
+**Auf dem Pi läuft:** LiDAR, Antrieb, Nav2 mit **MPPI** (`config/nav2_mppi.yaml`), AMCL mit einer Karte aus `map/`, Fernsteuerung (`mode_manager`, `config_server`). Die Zenoh-Bridge läuft dort als Dienst.
 **Auf dem PC läuft:** der Web-Leitstand im Docker-Container, verbunden über die Zenoh-Bridge (TCP 7447).
 
 ## Einmalig
@@ -29,7 +29,7 @@ Varianten (Umgebungsvariablen vor `./start.sh`, kombinierbar):
 | `MAP=shoprover ./start.sh` | andere Karte aus `map/` (Standard: `semcon`) |
 | `NAV2=rpp ./start.sh` | Regulated Pure Pursuit statt MPPI (`config/nav2_amcl_new.yaml`) |
 | `INITIAL_MODE=uwb ./start.sh` | gleich im Modus „UWB folgen“ starten (Standard: `idle`) |
-| `CONTROL=0 ./start.sh` | ohne Fernsteuerung (UWB/Loop von Hand starten) |
+| `CONTROL=0 ./start.sh` | ohne Fernsteuerung (UWB von Hand starten) |
 
 `start.sh` zeigt am Anfang, welche Nav2-Datei und welche Karte es lädt (`>>> Nav2-Konfiguration`, `>>> Karte`). Beenden mit **Strg+C**, das beendet alle Teile.
 
@@ -57,10 +57,9 @@ Browser: **http://localhost:8080**, vom Tablet `http://<IP des PCs>:8080`. Oben 
 ## 3. Im Leitstand
 
 1. **Startpose setzen:** Werkzeug „⌖ Startpose“, auf der Karte dorthin klicken, wo der Rover steht, und in Blickrichtung ziehen. Erst danach passen LiDAR-Punkte und Karte zusammen.
-2. **Modus wählen:** Stopp, Manuell (Joystick), UWB folgen (Person mit Tag), Loop (Checkpoints).
-3. **Loop:** Checkpoints auf der Karte setzen, „An Rover senden“ (gespeichert in `config/loop_points.yaml`), „Loop starten“.
-4. **Einstellungen (⚙):** Geschwindigkeit (MPPI `vx_max`), Drehrate (`wz_max`), Abstände usw. live ändern; mit Haken auch in die Datei schreiben.
-5. **STOPP** (rot, oben rechts) hält den Rover sofort an.
+2. **Modus wählen:** Stopp, Manuell (Joystick), UWB folgen (Person mit Tag).
+3. **Einstellungen (⚙):** Geschwindigkeit (MPPI `vx_max`), Drehrate (`wz_max`), Abstände usw. live ändern; mit Haken auch in die Datei schreiben.
+4. **STOPP** (rot, oben rechts) hält den Rover sofort an.
 
 ## Karte wechseln
 
@@ -69,7 +68,7 @@ Browser: **http://localhost:8080**, vom Tablet `http://<IP des PCs>:8080`. Oben 
 | beim Start | `MAP=shoprover ./start.sh` |
 | im laufenden Betrieb | auf dem Pi in einem zweiten Terminal `./change_map.sh shoprover` (ohne Name: Liste der Karten) |
 
-Nach einem Wechsel im Betrieb: **Startpose neu setzen**. Loop-Checkpoints gehören zu einer Karte: in `config/loop_points.yaml` stehen Koordinaten der Karte, mit der sie gesetzt wurden, also nach dem Wechsel neu setzen.
+Nach einem Wechsel im Betrieb: **Startpose neu setzen**.
 
 Neue Karte: mit `slam_toolbox` aufnehmen ([Build.md, „Neue Karte aufnehmen“](Build.md)), `.yaml` und `.pgm` nach `map/` legen, committen. Dann steht sie unter ihrem Dateinamen für `MAP=` und `change_map.sh` bereit.
 

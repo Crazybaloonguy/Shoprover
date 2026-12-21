@@ -4,7 +4,7 @@ Simulated Shoprover for the web demo (no hardware needed).
 
 A person with a UWB tag walks through a small supermarket (shelves, a cart,
 another shopper). The rover has the same modes as the real one with
-controller_package mode_manager + loop_node, and publishes the same topics:
+controller_package mode_manager, and publishes the same topics:
 
   /map, /global_costmap/costmap      nav_msgs/OccupancyGrid (latched)
   /scan                              sensor_msgs/LaserScan (ray cast)
@@ -16,14 +16,11 @@ controller_package mode_manager + loop_node, and publishes the same topics:
   /uwb/status                        std_msgs/String (latched)
   /navigate_to_pose/_action/status   action_msgs/GoalStatusArray
   /rover/mode                        std_msgs/String JSON (latched), like mode_manager
-  /loop/checkpoints, /loop/checkpoints_json, /loop/current, /loop/status   like loop_node
 
 and listens on:
 
-  /rover/set_mode        idle | manual | loop | uwb[:follow_mode]
+  /rover/set_mode        idle | manual | uwb[:follow_mode]
   /cmd_vel_nav           geometry_msgs/TwistStamped (mode manual)
-  /loop/command          start | stop | restart
-  /loop/set_checkpoints  JSON list of checkpoints
   /goal_pose             drive there once (like Nav2's goal_pose)
   /initialpose           put the rover there
 
@@ -46,7 +43,7 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 import tf2_ros
 
 from action_msgs.msg import GoalStatus, GoalStatusArray
-from geometry_msgs.msg import Pose, PoseArray, PoseStamped, PoseWithCovarianceStamped
+from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
 from geometry_msgs.msg import TransformStamped, TwistStamped
 from nav_msgs.msg import OccupancyGrid, Odometry
 from nav_msgs.msg import Path as PathMsg
@@ -64,8 +61,6 @@ ROUTE = [(0.0, 1.0), (17.0, 1.0), (17.0, 4.3), (0.0, 4.3), (0.0, 7.4),
          (17.0, 7.4), (17.0, 10.6), (0.0, 10.6)]      # closed loop through the aisles
 PAUSES = {2: 4.0, 4: 3.0, 6: 4.0}                     # waypoint index -> seconds standing
 DYNAMIC = [(10.0, 11.55, 0.30), (6.0, 5.0, 0.20)]     # cart, other shopper: x, y, radius
-CHECKPOINTS = [('Eingang', 0.5, 1.0), ('Obst', 16.5, 1.2), ('Kühlregal', 16.5, 7.4),
-               ('Kasse', 1.0, 10.6)]                  # default loop of the simulation
 PERSON_SPEED = 0.45
 FOLLOW_DISTANCE = 1.6                                 # m to the person (like follow_tag.xml)
 GOAL_OFFSET = 1.0
@@ -95,9 +90,8 @@ LATCHED = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
 # Recorded map instead of the built-in supermarket (map_server format: .yaml + .pgm).
 # SIM_MAP=semcon means /shoprover/map/semcon.yaml (docker-compose.sim.yml mounts ../map there).
 MAP_DIR = '/shoprover/map'
-SIM_CHECKPOINTS = os.environ.get('SIM_CHECKPOINTS', '/shoprover/config/loop_points.yaml')
-AUTO_CHECKPOINTS = 4                                  # when the checkpoint file has none
-CHECKPOINT_PAUSE = 3.0                                # s the person stands at a checkpoint
+STOPS = 4                                             # stops of the person on a recorded map
+STOP_PAUSE = 3.0                                      # s the person stands at a stop
 PERSON_LEAD = 2.5                                     # m the person starts ahead of the rover
 MAP = None                                            # load_map() result, set by main()
 
@@ -433,24 +427,7 @@ class Planner:
         return smooth
 
 
-def read_checkpoints(path, planner):
-    """Checkpoints from a loop_points.yaml that lie on free space of this map, else []."""
-    import yaml
-    try:
-        with open(path) as f:
-            points = (yaml.safe_load(f) or {}).get('points') or []
-        result = [(str(p.get('name') or f'P{i + 1}'), float(p['x']), float(p['y']))
-                  for i, p in enumerate(points)]
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, yaml.YAMLError):
-        return []
-    for _, x, y in result:
-        i, j = planner.cell(x, y)
-        if not planner.free(i, j, ()):
-            return []                                 # file belongs to another map
-    return result
-
-
-def auto_checkpoints(planner, n):
+def auto_stops(planner, n):
     """n points far apart on open floor (>= INFLATION from walls), all reachable."""
     w = planner.w
     # largest connected area the rover can drive in
@@ -490,19 +467,17 @@ def auto_checkpoints(planner, n):
 
 
 def map_scene(planner, grid):
-    """Checkpoints, walking route of the person and its pauses for a recorded map."""
-    checkpoints = read_checkpoints(SIM_CHECKPOINTS, planner) if SIM_CHECKPOINTS else []
-    if len(checkpoints) < 2:
-        checkpoints = auto_checkpoints(planner, AUTO_CHECKPOINTS)
+    """Stops, walking route of the person and its pauses for a recorded map."""
+    stops = auto_stops(planner, STOPS)
     route, pauses = [], {}
-    for k, (_, x, y) in enumerate(checkpoints):
-        _, nx, ny = checkpoints[(k + 1) % len(checkpoints)]
-        pauses[len(route)] = CHECKPOINT_PAUSE
+    for k, (_, x, y) in enumerate(stops):
+        _, nx, ny = stops[(k + 1) % len(stops)]
+        pauses[len(route)] = STOP_PAUSE
         route.append((x, y))
         seg = planner.plan((x, y), (nx, ny))
         # smoothing may cut a corner: drop points that ended up in a wall
         route.extend([q for q in seg[1:-1] if not grid.occupied(*q)] if seg else [])
-    return checkpoints, route, pauses
+    return stops, route, pauses
 
 
 # Nodes with the parameters the settings page of the web demo changes (config_server).
@@ -540,16 +515,15 @@ class FakeRover(Node):
         self.grid = Grid(MAP)
         self.planner = Planner(self.grid)
         if MAP is None:
-            checkpoints = CHECKPOINTS
             self.route, self.pauses, self.dynamic = ROUTE, PAUSES, DYNAMIC
             self.wp = 1                              # next waypoint of the person
             self.person = [3.0, ROUTE[0][1]]
             self.pose = [0.6, 1.0, 0.0]
             self.get_logger().info(f'supermarket {self.grid.w}x{self.grid.h} cells ready')
         else:
-            checkpoints, self.route, self.pauses = map_scene(self.planner, self.grid)
+            stops, self.route, self.pauses = map_scene(self.planner, self.grid)
             self.dynamic = []                        # cart and shopper only in the supermarket
-            # rover on the first checkpoint, the person PERSON_LEAD ahead on the route
+            # rover on the first stop, the person PERSON_LEAD ahead on the route
             k, walked = 0, 0.0
             while k + 1 < len(self.route) and walked < PERSON_LEAD:
                 walked += math.dist(self.route[k], self.route[k + 1])
@@ -559,8 +533,8 @@ class FakeRover(Node):
             x, y = self.route[0]
             self.pose = [x, y, math.atan2(self.person[1] - y, self.person[0] - x)]
             self.get_logger().info(
-                f'map {SIM_MAP_FILE}: {self.grid.w}x{self.grid.h} cells, checkpoints '
-                + ', '.join(f'{n} ({x:.2f}, {y:.2f})' for n, x, y in checkpoints))
+                f'map {SIM_MAP_FILE}: {self.grid.w}x{self.grid.h} cells, stops of the person '
+                + ', '.join(f'{n} ({x:.2f}, {y:.2f})' for n, x, y in stops))
 
         self.pause = 0.0
         self.v, self.w = 0.0, 0.0
@@ -578,14 +552,6 @@ class FakeRover(Node):
         # mode (like controller_package mode_manager)
         self.mode = os.environ.get('SIM_INITIAL_MODE', 'uwb')
         self.follow_mode = 'navigate'
-        # loop (like controller_package loop_node)
-        self.loop_points = [{'name': n, 'x': x, 'y': y, 'yaw': None, 'wait': None}
-                            for n, x, y in checkpoints]
-        self.loop_wait = 2.0
-        self.loop_running = False
-        self.loop_index = 0
-        self.loop_hold = 0.0         # s still waiting at a checkpoint
-
         self.pub = {
             'map': self.create_publisher(OccupancyGrid, '/map', LATCHED),
             'costmap': self.create_publisher(OccupancyGrid, '/global_costmap/costmap', LATCHED),
@@ -599,15 +565,9 @@ class FakeRover(Node):
             'nav_status': self.create_publisher(GoalStatusArray,
                                                 '/navigate_to_pose/_action/status', 1),
             'mode': self.create_publisher(String, '/rover/mode', LATCHED),
-            'loop_points': self.create_publisher(PoseArray, '/loop/checkpoints', LATCHED),
-            'loop_json': self.create_publisher(String, '/loop/checkpoints_json', LATCHED),
-            'loop_current': self.create_publisher(PoseStamped, '/loop/current', LATCHED),
-            'loop_status': self.create_publisher(String, '/loop/status', LATCHED),
         }
         self.create_subscription(String, '/rover/set_mode', self.on_set_mode, 10)
         self.create_subscription(TwistStamped, '/cmd_vel_nav', self.on_cmd_vel, 10)
-        self.create_subscription(String, '/loop/command', self.on_loop_command, 10)
-        self.create_subscription(String, '/loop/set_checkpoints', self.on_set_checkpoints, 10)
         self.create_subscription(PoseStamped, '/goal_pose', self.on_goal_pose, 10)
         self.create_subscription(PoseWithCovarianceStamped, '/initialpose', self.on_initialpose, 10)
 
@@ -618,8 +578,6 @@ class FakeRover(Node):
         self.publish_map()
         self.pub['uwb_status'].publish(String(
             data='ready: anchors 0x0001, 0x0002, 0x0003 registered at tag 0x0100 (Simulation)'))
-        self.publish_loop()
-        self.loop_status('stopped, %d checkpoints loaded' % len(self.loop_points))
         self.enter_mode(self.mode)
 
         self.dt = 0.05
@@ -682,7 +640,7 @@ class FakeRover(Node):
 
     def on_set_mode(self, msg):
         mode, _, follow = msg.data.strip().lower().partition(':')
-        if mode not in ('idle', 'manual', 'loop', 'uwb'):
+        if mode not in ('idle', 'manual', 'uwb'):
             self.get_logger().warn(f'unknown mode {msg.data}')
             return
         if follow:
@@ -691,13 +649,9 @@ class FakeRover(Node):
 
     def enter_mode(self, mode):
         self.get_logger().info(f'mode {self.mode} -> {mode}')
-        if self.mode == 'loop' and mode != 'loop':
-            self.loop_stop('stopped')
         self.mode = mode
         self.stop_navigation(GoalStatus.STATUS_CANCELED if self.target else None)
         self.last_goal = None
-        if mode == 'loop':
-            self.loop_start()
         self.publish_mode()
 
     def on_cmd_vel(self, msg):
@@ -706,7 +660,7 @@ class FakeRover(Node):
             self.cmd_time = self.get_clock().now().nanoseconds / 1e9
 
     def on_goal_pose(self, msg):
-        if self.mode in ('loop', 'uwb'):
+        if self.mode == 'uwb':
             self.enter_mode('idle')
         p = msg.pose
         self.navigate(p.position.x, p.position.y, yaw_of(p.orientation))
@@ -718,86 +672,6 @@ class FakeRover(Node):
         self.path = None
         if self.target:
             self.navigate(*self.target)
-
-    # --- loop (like loop_node)
-    def publish_loop(self):
-        arr = PoseArray()
-        arr.header.stamp, arr.header.frame_id = self.now(), 'map'
-        for i, p in enumerate(self.loop_points):
-            pose = Pose()
-            pose.position.x, pose.position.y = p['x'], p['y']
-            (pose.orientation.x, pose.orientation.y,
-             pose.orientation.z, pose.orientation.w) = quat(self.loop_yaw(i))
-            arr.poses.append(pose)
-        self.pub['loop_points'].publish(arr)
-        self.pub['loop_json'].publish(String(data=json.dumps({
-            'frame_id': 'map', 'wait': self.loop_wait, 'points': self.loop_points,
-            'running': self.loop_running, 'index': self.loop_index if self.loop_running else None,
-            'record': False, 'file': '(Simulation)'})))
-
-    def loop_status(self, text):
-        self.pub['loop_status'].publish(String(data=text))
-        self.publish_loop()
-
-    def loop_yaw(self, i):
-        p = self.loop_points[i]
-        if p.get('yaw') is not None:
-            return p['yaw']
-        n = self.loop_points[(i + 1) % len(self.loop_points)]
-        return math.atan2(n['y'] - p['y'], n['x'] - p['x'])
-
-    def loop_label(self, i):
-        return f'{i + 1}/{len(self.loop_points)} ({self.loop_points[i]["name"]})'
-
-    def loop_start(self):
-        if len(self.loop_points) < 2:
-            self.loop_running = False
-            self.loop_status(f'error: {len(self.loop_points)} checkpoint(s), at least 2 needed')
-            return
-        self.loop_running = True
-        self.loop_index = 0
-        self.loop_hold = 0.0
-        self.loop_send()
-
-    def loop_stop(self, text):
-        self.loop_running = False
-        self.stop_navigation(GoalStatus.STATUS_CANCELED)
-        self.loop_status(text)
-
-    def loop_send(self):
-        p = self.loop_points[self.loop_index]
-        yaw = self.loop_yaw(self.loop_index)
-        self.pub['loop_current'].publish(self.pose_stamped('map', p['x'], p['y'], yaw))
-        self.loop_status(f'driving to {self.loop_label(self.loop_index)}')
-        self.navigate(p['x'], p['y'], yaw)
-
-    def on_loop_command(self, msg):
-        command = msg.data.strip().lower()
-        if command in ('start', 'restart'):
-            if self.mode != 'loop':
-                self.enter_mode('loop')
-            elif command == 'restart' or not self.loop_running:
-                self.loop_start()
-        elif command == 'stop':
-            self.loop_stop('stopped')
-
-    def on_set_checkpoints(self, msg):
-        try:
-            data = json.loads(msg.data)
-            self.loop_points = [{'name': str(p.get('name') or f'P{i + 1}'),
-                                 'x': float(p['x']), 'y': float(p['y']),
-                                 'yaw': None if p.get('yaw') is None else float(p['yaw']),
-                                 'wait': None if p.get('wait') is None else float(p['wait'])}
-                                for i, p in enumerate(data.get('points') or [])]
-            if 'wait' in data:
-                self.loop_wait = float(data['wait'])
-        except (ValueError, KeyError, TypeError, AttributeError) as e:
-            self.get_logger().error(f'checkpoints ignored: {e}')
-            return
-        if self.loop_running:
-            self.loop_start()
-        else:
-            self.loop_status(f'stopped, {len(self.loop_points)} checkpoints saved')
 
     # --- navigation (instead of Nav2)
     def navigate(self, x, y, yaw):
@@ -816,12 +690,6 @@ class FakeRover(Node):
     def reached(self):
         self.target, self.path = None, None
         self.nav_state = GoalStatus.STATUS_SUCCEEDED
-        if self.mode == 'loop' and self.loop_running:
-            p = self.loop_points[self.loop_index]
-            wait = p['wait'] if p.get('wait') is not None else self.loop_wait
-            self.loop_hold = max(wait, 0.01)
-            self.loop_status(f'reached {self.loop_label(self.loop_index)}'
-                             + (f', waiting {wait:g} s' if wait else ''))
 
     @staticmethod
     def turn_rate(err):
@@ -915,13 +783,6 @@ class FakeRover(Node):
                     self.navigate(gx, gy, a + math.pi)
                 else:
                     self.last_plan = now
-
-        # loop: wait at the checkpoint, then the next one
-        if self.mode == 'loop' and self.loop_running and self.loop_hold > 0.0:
-            self.loop_hold -= dt
-            if self.loop_hold <= 0.0:
-                self.loop_index = (self.loop_index + 1) % len(self.loop_points)
-                self.loop_send()
 
         # wanted velocity
         want = (0.0, 0.0)

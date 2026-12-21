@@ -24,13 +24,11 @@
           "/goal_update", "/goal_pose",
           "/uwb/tag_pose", "/uwb/status",
           "/rover/mode",
-          "/loop/checkpoints", "/loop/checkpoints_json", "/loop/current", "/loop/status",
           "/config/params", "/config/files", "/config/result",
         ],
         // PC -> Pi: Steuerbefehle aus dem Leitstand
         subscribers: [
           "/rover/set_mode", "/cmd_vel_nav",
-          "/loop/set_checkpoints", "/loop/command",
           "/goal_pose", "/initialpose",
           "/config/set", "/config/write",
         ],

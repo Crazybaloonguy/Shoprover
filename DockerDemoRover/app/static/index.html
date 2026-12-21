@@ -47,7 +47,6 @@
         <button data-mode="idle"><span class="ico">⏸</span><b>Stopp</b><small>steht</small></button>
         <button data-mode="manual"><span class="ico">🕹</span><b>Manuell</b><small>Joystick</small></button>
         <button data-mode="uwb"><span class="ico">📡</span><b>UWB folgen</b><small>Person</small></button>
-        <button data-mode="loop"><span class="ico">🔁</span><b>Loop</b><small>Checkpoints</small></button>
       </div>
       <div class="row uwb-opts" id="uwb-opts">
         <label for="follow-mode">Folge-Art</label>
@@ -58,27 +57,6 @@
         </select>
       </div>
       <p class="detail" id="mode-detail">–</p>
-    </section>
-
-    <section>
-      <div class="h2row">
-        <h2>Checkpoints</h2>
-        <span id="loop-dirty" class="pill warn hidden">nicht gesendet</span>
-      </div>
-      <ol class="points" id="points"></ol>
-      <p class="empty" id="points-empty">Noch keine Punkte. „Punkte setzen“ wählen und auf den Boden klicken.</p>
-      <div class="btns">
-        <button id="tool-points" class="tool" data-tool="points">＋ Punkte setzen</button>
-        <button id="btn-clear" class="ghost">Alle löschen</button>
-      </div>
-      <div class="btns">
-        <button id="btn-save" class="primary" disabled>An Rover senden</button>
-        <button id="btn-revert" class="ghost" disabled>Verwerfen</button>
-      </div>
-      <div class="btns">
-        <button id="btn-loop" class="accent">▶ Loop starten</button>
-      </div>
-      <p class="detail" id="loop-status">–</p>
     </section>
 
     <section>
@@ -118,7 +96,6 @@
         <label><input type="checkbox" data-layer="local" checked><span class="c-local">Fahrbewegung</span></label>
         <label><input type="checkbox" data-layer="trail" checked><span class="c-trail">Spur</span></label>
         <label><input type="checkbox" data-layer="person" checked><span class="c-person">Person</span></label>
-        <label><input type="checkbox" data-layer="loop" checked><span class="c-loop">Checkpoints</span></label>
       </div>
     </section>
     <section>
@@ -150,7 +127,6 @@
         <div class="tabs" id="cfg-tabs">
           <button data-tab="nav2" class="on">Fahren</button>
           <button data-tab="uwb">UWB folgen</button>
-          <button data-tab="loop">Loop</button>
           <button data-tab="files">Dateien</button>
         </div>
         <button class="close" id="cfg-close" title="Schließen (Esc)">✕</button>

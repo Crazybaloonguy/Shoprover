@@ -81,7 +81,6 @@ function updatePanel() {
   $('nav').textContent = nav.length ? nav.join(' · ') : '–';
   $('planlen').textContent = state.plan ? fmt(pathLength(state.plan), 'm') : '–';
   $('uwb').textContent = state.uwb_status || '–';
-  $('loop').textContent = state.loop ? (state.loop.status || `${state.loop.points.length} Checkpoints`) : '–';
 
   const list = $('topics');
   list.innerHTML = '';
@@ -130,7 +129,6 @@ function draw() {
     ctx.fillStyle = '#ff5d5d';
     for (const [x, y] of state.scan) ctx.fillRect(sx(x) - 2, sy(y) - 2, 4, 4);
   }
-  if (layers.loop && state.loop) drawLoop(state.loop);
   if (layers.plan) drawLine(state.plan, '#3fb950', 3);
   if (layers.local_plan) drawLine(state.local_plan, '#39c5ff', 5);
   if (layers.tag && state.tag && state.robot) drawLink(state.robot, state.tag);
@@ -177,24 +175,6 @@ function drawLine(pts, color, width, dash) {
   for (const [x, y] of pts) ctx.lineTo(sx(x), sy(y));
   ctx.stroke();
   ctx.restore();
-}
-
-function drawLoop(loop) {
-  const pts = loop.points;
-  if (pts.length > 1) drawLine(pts.concat([pts[0]]), 'rgba(196,140,255,.55)', 2, [8, 6]);
-  pts.forEach(([x, y], i) => {
-    const active = i === loop.current;
-    ctx.save();
-    ctx.fillStyle = active ? '#c48cff' : '#2a2140';
-    ctx.strokeStyle = '#c48cff';
-    ctx.lineWidth = 2;
-    ctx.beginPath(); ctx.arc(sx(x), sy(y), active ? 13 : 11, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
-    ctx.fillStyle = active ? '#0f1419' : '#e6edf3';
-    ctx.font = '700 12px system-ui, sans-serif';
-    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-    ctx.fillText(String(i + 1), sx(x), sy(y) + 1);
-    ctx.restore();
-  });
 }
 
 function drawRobot(r, fp) {

@@ -1,10 +1,9 @@
-# Parameter für uwb_node und loop_node (ROS-2-Parameterdatei).
-# Überschreibt die Standardwerte in uwb_package/launch/uwb.launch.py und
-# controller_package/launch/rover_control.launch.py. Erklärung der Werte: dort.
+# Parameter für uwb_node (ROS-2-Parameterdatei).
+# Überschreibt die Standardwerte in uwb_package/launch/uwb.launch.py. Erklärung der Werte: dort.
 # Wird auch vom Web-Leitstand geschrieben (Einstellungen), Sicherung: rover_params.yaml.bak
 #
 # uwb_node liest die Werte nur beim Start: Änderungen wirken beim nächsten Start
-# von "UWB folgen". loop_node übernimmt retry_delay und max_retries sofort.
+# von "UWB folgen".
 
 uwb_node:
   ros__parameters:
@@ -14,7 +13,3 @@ uwb_node:
     publish_period: 3.0       # s, höchstens so oft ein neues Ziel
     follow_distance: 1.7      # m, Abstand für den Following Server (follow_mode following/hybrid)
 
-loop_node:
-  ros__parameters:
-    retry_delay: 3.0          # s, Warten bevor ein Checkpoint erneut versucht wird
-    max_retries: 2            # Versuche, danach wird der Checkpoint übersprungen

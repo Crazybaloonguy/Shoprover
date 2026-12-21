@@ -13,10 +13,10 @@ Which file holds which parameter:
     Nav2 nodes             nav2_params_file (the file start.sh passes to Nav2, default
                            nav2_mppi.yaml; with MPPI the controller settings are
                            FollowPath.vx_max / wz_max, see MPPI_PARAMS)
-    uwb_node, loop_node    config_dir/rover_params.yaml (read by uwb.launch.py
-                           and rover_control.launch.py, overrides their defaults)
+    uwb_node               config_dir/rover_params.yaml (read by uwb.launch.py,
+                           overrides its defaults)
 
-Live: Nav2 and loop_node take most values at once. uwb_node reads its
+Live: Nav2 takes the values at once. uwb_node reads its
 parameters only at start: a change there works the next time the mode
 "uwb" starts (the page offers to restart it).
 
@@ -82,11 +82,6 @@ PARAMS = {
                    'Ziel höchstens alle', 's', 0.5, 10.0, 0.5),
     'uwb.follow_distance': ('uwb', 'uwb_node', 'follow_distance', ROVER,
                             'Abstand (Following Server)', 'm', 0.8, 3.0, 0.05),
-    # --- Loop (live)
-    'loop.retry_delay': ('loop', 'loop_node', 'retry_delay', ROVER,
-                         'Warten vor neuem Versuch', 's', 0.5, 30.0, 0.5),
-    'loop.max_retries': ('loop', 'loop_node', 'max_retries', ROVER,
-                         'Versuche, dann überspringen', '', 0, 10, 1),
 }
 STARTUP_ONLY = {'uwb_node'}           # read their parameters only at start
 

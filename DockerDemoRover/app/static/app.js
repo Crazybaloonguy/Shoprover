@@ -9,7 +9,7 @@ const $ = (id) => document.getElementById(id);
 const COLORS = {
   floor: 0x131c2e, unknown: 0x0a0f1a, wall: 0x3b4a63, wallTop: 0x5eead4,
   scan: 0xf43f5e, plan: 0x4ade80, local: 0x38bdf8, trail: 0x2dd4bf, goal: 0xfacc15,
-  person: 0xfb923c, loop: 0xa78bfa, loopCurrent: 0xe9d5ff, frame: 0xc8d2de, pose: 0x38bdf8,
+  person: 0xfb923c, frame: 0xc8d2de, pose: 0x38bdf8,
 };
 const WALL_HEIGHT = 0.6;
 const LASER_HEIGHT = 0.28;
@@ -20,10 +20,9 @@ const CMD_MS = 100;
 let state = null;
 let connected = false;
 let mapVersion = -1, costVersion = -1;
-let draft = null;               // edited checkpoints (not yet sent), null = show the rover's list
-let tool = null;                // 'points' | 'goal' | 'pose' | null
+let tool = null;                // 'goal' | 'pose' | null
 let camMode = 'follow';
-const layers = { walls: true, scan: true, costmap: false, plan: true, local: true, trail: true, person: true, loop: true };
+const layers = { walls: true, scan: true, costmap: false, plan: true, local: true, trail: true, person: true };
 const robotShown = { x: 0, y: 0, yaw: 0, init: false };
 let pendingMode = null;
 
@@ -410,7 +409,6 @@ function ribbonMesh(color, opacity, h) {
 const planMesh = ribbonMesh(COLORS.plan, 0.85, 0.025);
 const localMesh = ribbonMesh(COLORS.local, 0.95, 0.03);
 const trailMesh = ribbonMesh(COLORS.trail, 0.28, 0.02);
-const loopLine = ribbonMesh(COLORS.loop, 0.35, 0.018);
 
 // goal flag
 const goal = new THREE.Group();
@@ -457,35 +455,6 @@ const tether = new THREE.Line(new THREE.BufferGeometry(),
   new THREE.LineDashedMaterial({ color: COLORS.person, dashSize: 0.15, gapSize: 0.1, transparent: true, opacity: 0.8 }));
 tether.position.z = 0.04;
 world.add(tether);
-
-// checkpoints
-const pinGroup = new THREE.Group();
-world.add(pinGroup);
-let pinSignature = '';
-
-function pinObject(i, name, current, editing) {
-  const g = new THREE.Group();
-  const color = current ? COLORS.loopCurrent : COLORS.loop;
-  const mat = new THREE.MeshStandardMaterial({ color, emissive: color, emissiveIntensity: current ? 0.7 : 0.35, roughness: 0.4 });
-  const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.02, 0.7, 10), mat);
-  stem.rotation.x = Math.PI / 2; stem.position.z = 0.35;
-  const head = new THREE.Mesh(new THREE.SphereGeometry(0.09, 20, 14), mat);
-  head.position.z = 0.75;
-  const disc = new THREE.Mesh(new THREE.CircleGeometry(0.28, 40),
-    new THREE.MeshBasicMaterial({ color, transparent: true, opacity: editing ? 0.18 : 0.28, depthWrite: false }));
-  disc.position.z = 0.014;
-  const ring = new THREE.Mesh(new THREE.RingGeometry(0.26, 0.3, 40),
-    new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.9, side: THREE.DoubleSide, depthWrite: false }));
-  ring.position.z = 0.016;
-  stem.castShadow = head.castShadow = true;
-  const label = textSprite(`${i + 1}  ${name}`, { color: current ? '#1e1b4b' : '#ede9fe',
-    bg: current ? 'rgba(233,213,255,0.95)' : 'rgba(46,16,101,0.85)', size: 0.26,
-    border: editing ? 'rgba(250,204,21,0.9)' : null });
-  label.position.z = 1.05;
-  g.add(stem, head, disc, ring, label);
-  g.userData = { index: i, ring, current };
-  return g;
-}
 
 // tool preview (goal / start pose arrow)
 const preview = new THREE.Group();
@@ -551,36 +520,12 @@ function updateScene(s) {
     tether.computeLineDistances();
   }
 
-  updatePins();
 }
 
 function setRibbon(mesh, pts, width) {
   mesh.geometry.dispose();
   mesh.geometry = ribbonGeometry(pts, width);
   mesh.visible = !!pts && pts.length > 1;
-}
-
-function currentPoints() {
-  if (draft) return draft;
-  return (state?.loop?.items || (state?.loop?.points || []).map((p, i) => ({ name: `P${i + 1}`, x: p[0], y: p[1] })));
-}
-
-function updatePins(force = false) {
-  const pts = layers.loop ? currentPoints() : [];
-  const cur = draft ? null : state?.loop?.current;
-  const sig = JSON.stringify([pts.map((p) => [p.name, p.x.toFixed(3), p.y.toFixed(3)]), cur, !!draft]);
-  if (sig === pinSignature && !force) return;
-  pinSignature = sig;
-  pinGroup.children.slice().forEach((c) => { pinGroup.remove(c); disposeTree(c); });
-  pts.forEach((p, i) => {
-    const pin = pinObject(i, p.name, i === cur, !!draft);
-    pin.position.set(p.x, p.y, 0);
-    pinGroup.add(pin);
-  });
-  loopLine.geometry.dispose();
-  loopLine.geometry = ribbonGeometry(pts.map((p) => [p.x, p.y]), 0.05, pts.length > 2);
-  loopLine.visible = pts.length > 1;
-  renderPointList();
 }
 
 // ------------------------------------------------------------------ camera
@@ -630,46 +575,20 @@ function groundPoint(e) {
   return [local.x, local.y];
 }
 
-function pinAt(e) {
-  const hit = pick(e, pinGroup.children)[0];
-  if (!hit) return null;
-  let o = hit.object;
-  while (o && o.parent !== pinGroup) o = o.parent;
-  return o ? o.userData.index : null;
-}
-
 function onPointerDown(e) {
   if (e.button !== 0 || !tool) return;
   const g = groundPoint(e);
   if (!g) return;
-  if (tool === 'points') {
-    const idx = pinAt(e);
-    if (idx != null) {
-      startDraft();
-      drag = { kind: 'pin', index: idx };
-      controls.enabled = false;
-      canvas.style.cursor = 'grabbing';
-    } else {
-      drag = { kind: 'click', start: g, sx: e.clientX, sy: e.clientY };
-    }
-  } else {
-    drag = { kind: 'arrow', start: g };
-    controls.enabled = false;
-    preview.position.set(g[0], g[1], 0); preview.rotation.z = 0; preview.visible = true;
-  }
+  drag = { kind: 'arrow', start: g };
+  controls.enabled = false;
+  preview.position.set(g[0], g[1], 0); preview.rotation.z = 0; preview.visible = true;
 }
 
 function onPointerMove(e) {
-  if (!drag) {
-    if (tool === 'points') canvas.style.cursor = pinAt(e) != null ? 'grab' : 'crosshair';
-    return;
-  }
+  if (!drag) return;
   const g = groundPoint(e);
   if (!g) return;
-  if (drag.kind === 'pin') {
-    draft[drag.index].x = g[0]; draft[drag.index].y = g[1];
-    updatePins(true); markDirty();
-  } else if (drag.kind === 'arrow') {
+  if (drag.kind === 'arrow') {
     const dx = g[0] - drag.start[0], dy = g[1] - drag.start[1];
     if (Math.hypot(dx, dy) > 0.05) preview.rotation.z = Math.atan2(dy, dx);
   }
@@ -679,15 +598,6 @@ function onPointerUp(e) {
   if (!drag) return;
   const d = drag; drag = null;
   controls.enabled = true;
-  if (d.kind === 'pin') { canvas.style.cursor = 'grab'; return; }
-  if (d.kind === 'click') {
-    if (Math.hypot(e.clientX - d.sx, e.clientY - d.sy) < 6) {
-      startDraft();
-      draft.push({ name: `P${draft.length + 1}`, x: d.start[0], y: d.start[1] });
-      updatePins(true); markDirty();
-    }
-    return;
-  }
   if (d.kind === 'arrow') {
     const yaw = preview.rotation.z;
     preview.visible = false;
@@ -708,7 +618,6 @@ function setTool(t) {
   canvas.style.cursor = tool ? 'crosshair' : '';
   const hint = $('hint');
   const text = {
-    points: '<b>Punkte setzen:</b> auf den Boden klicken = neuer Punkt · Punkt ziehen = verschieben',
     goal: '<b>Ziel:</b> auf den Boden klicken und in Fahrtrichtung ziehen',
     pose: '<b>Startpose:</b> wo steht der Rover wirklich? Klicken und in Blickrichtung ziehen',
   }[tool];
@@ -717,80 +626,13 @@ function setTool(t) {
 }
 document.querySelectorAll('.tool').forEach((b) => b.addEventListener('click', () => setTool(b.dataset.tool)));
 
-// ------------------------------------------------------------------ checkpoints editing
-function startDraft() {
-  if (!draft) draft = currentPoints().map((p) => ({ ...p }));
-}
-
-function markDirty() {
-  const dirty = !!draft;
-  $('loop-dirty').classList.toggle('hidden', !dirty);
-  $('btn-save').disabled = !dirty;
-  $('btn-revert').disabled = !dirty;
-}
-
-function renderPointList() {
-  const list = $('points');
-  const pts = currentPoints();
-  const cur = draft ? null : state?.loop?.current;
-  // keep focus while typing a name
-  const focused = document.activeElement?.closest?.('#points li')?.dataset.index;
-  if (focused != null && list.children.length === pts.length) {
-    pts.forEach((p, i) => {
-      const li = list.children[i];
-      li.classList.toggle('current', i === cur);
-      li.querySelector('.xy').textContent = `${p.x.toFixed(1)}, ${p.y.toFixed(1)}`;
-    });
-    return;
-  }
-  list.innerHTML = '';
-  pts.forEach((p, i) => {
-    const li = document.createElement('li');
-    li.dataset.index = i;
-    li.classList.toggle('current', i === cur);
-    li.innerHTML = `<span class="num">${i + 1}</span><input value="" aria-label="Name"><span class="xy"></span><button class="del" title="Löschen">✕</button>`;
-    const input = li.querySelector('input');
-    input.value = p.name;
-    li.querySelector('.xy').textContent = `${p.x.toFixed(1)}, ${p.y.toFixed(1)}`;
-    input.addEventListener('input', () => { startDraft(); draft[i].name = input.value || `P${i + 1}`; markDirty(); });
-    input.addEventListener('change', () => updatePins(true));
-    input.addEventListener('keydown', (e) => { if (e.key === 'Enter') input.blur(); e.stopPropagation(); });
-    li.querySelector('.del').addEventListener('click', () => { startDraft(); draft.splice(i, 1); updatePins(true); markDirty(); });
-    list.appendChild(li);
-  });
-  $('points-empty').classList.toggle('hidden', pts.length > 0);
-}
-
-$('btn-clear').addEventListener('click', () => {
-  if (!currentPoints().length) return;
-  draft = []; updatePins(true); markDirty();
-});
-$('btn-revert').addEventListener('click', () => { draft = null; updatePins(true); markDirty(); });
-$('btn-save').addEventListener('click', async () => {
-  if (!draft) return;
-  if (state && state.frame !== 'map') return toast('Erst Startpose setzen: Rover ist nicht lokalisiert', true);
-  const ok = await post('/api/checkpoints', { points: draft }, `${draft.length} Checkpoints gesendet und gespeichert`);
-  if (ok) { draft = null; markDirty(); updatePins(true); }
-});
-$('btn-loop').addEventListener('click', async () => {
-  const running = state?.loop?.running && state?.rover_mode?.mode === 'loop';
-  if (running) return post('/api/mode', { mode: 'idle' }, 'Loop angehalten');
-  if (draft) {
-    const ok = await post('/api/checkpoints', { points: draft }, 'Checkpoints gesendet');
-    if (!ok) return;
-    draft = null; markDirty();
-  }
-  if (currentPoints().length < 2) return toast('Mindestens 2 Checkpoints nötig', true);
-  setMode('loop');
-});
-
 // ------------------------------------------------------------------ modes + stop
 async function setMode(mode) {
   const body = { mode };
   if (mode === 'uwb') body.follow_mode = $('follow-mode').value;
   pendingMode = mode;
   renderModes();
-  const names = { idle: 'Stopp', manual: 'Manuell', uwb: 'UWB folgen', loop: 'Loop' };
+  const names = { idle: 'Stopp', manual: 'Manuell', uwb: 'UWB folgen' };
   const ok = await post('/api/mode', body, `Modus: ${names[mode]}`);
   if (!ok) { pendingMode = null; renderModes(); }
 }
@@ -818,7 +660,7 @@ function renderModes() {
     ? `${states[rm.state] || rm.state || ''}${rm.detail ? ' · ' + rm.detail : ''}`
     : 'Kein mode_manager gefunden – auf dem Rover „ros2 launch controller_package rover_control.launch.py“ starten. Manuelles Fahren geht trotzdem.';
   const badge = $('b-mode');
-  const names = { idle: 'Stopp', manual: 'Manuell', uwb: 'UWB folgen', loop: 'Loop' };
+  const names = { idle: 'Stopp', manual: 'Manuell', uwb: 'UWB folgen' };
   badge.textContent = mode ? `Modus: ${names[mode] || mode}` : 'Modus –';
   badge.className = 'badge ' + (rm?.state === 'error' ? 'bad' : mode && mode !== 'idle' ? 'mode' : '');
   const manual = mode === 'manual' || (!rm && connected);
@@ -893,7 +735,6 @@ document.querySelectorAll('#layers input').forEach((cb) => cb.addEventListener('
   if (costPlane) costPlane.visible = layers.costmap;
   if (layers.costmap && state?.costmap) loadCostmap(state.costmap);
   if (state) updateScene(state);
-  updatePins(true);
 }));
 
 // ------------------------------------------------------------------ telemetry panel
@@ -908,13 +749,6 @@ function renderTelemetry(s) {
   $('t-nav').textContent = s.follow_status ? `${s.nav_status || '–'} / Following ${s.follow_status}` : (s.nav_status || '–');
   $('t-plan').textContent = s.plan ? `${pathLength(s.plan).toFixed(1)} m` : '–';
   $('t-uwb').textContent = s.uwb_status || '–';
-
-  const loop = s.loop;
-  const running = loop?.running && s.rover_mode?.mode === 'loop';
-  const btn = $('btn-loop');
-  btn.textContent = running ? '■ Loop anhalten' : '▶ Loop starten';
-  btn.classList.toggle('running', !!running);
-  $('loop-status').textContent = loop?.status || (loop ? '–' : 'loop_node nicht gefunden');
 
   const ul = $('topics');
   ul.innerHTML = '';
@@ -988,7 +822,6 @@ async function poll() {
 const CFG_NOTES = {
   nav2: 'Wirkt sofort am laufenden Nav2. Datei: ',
   uwb: 'uwb_node liest die Werte beim Start: sie wirken beim nächsten Start von „UWB folgen“. Datei: ',
-  loop: 'Wirkt sofort am loop_node. Wartezeit an den Checkpoints: links im Checkpoint-Editor. Datei: ',
 };
 let cfgTab = 'nav2';
 let cfgParams = null;
@@ -1230,19 +1063,10 @@ function animate() {
   person.userData.pulse.scale.setScalar(p);
   person.userData.pulse.material.opacity = 0.7 * (1 - ((t * 0.8) % 1));
   goal.userData.ring.scale.setScalar(1 + 0.1 * Math.sin(t * 4));
-  pinGroup.children.forEach((pin) => {
-    if (pin.userData.current) {
-      const f = (t * 0.9) % 1;
-      pin.userData.ring.scale.setScalar(1 + 0.8 * f);
-      pin.userData.ring.material.opacity = 0.9 * (1 - f);
-    }
-  });
 
   controls.update();
   renderer.render(scene, camera);
 }
 
-renderPointList();
-markDirty();
 animate();
 poll();
