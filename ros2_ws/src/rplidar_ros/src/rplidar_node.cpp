@@ -54,6 +54,7 @@ rplidar_node::rplidar_node(const rclcpp::NodeOptions & options)
   scan_mode_ = this->declare_parameter("scan_mode", std::string());
   topic_name_ = this->declare_parameter("topic_name", std::string("scan"));
   auto_standby_ = this->declare_parameter("auto_standby", false);
+  load_ignore_angles();
 
   RCLCPP_INFO(
     this->get_logger(),
@@ -187,7 +188,91 @@ void rplidar_node::publish_scan(
     scan_msg.intensities[apply_index] = (float) (nodes[i].quality >> 2);
   }
 
+  /* blank out ignored sectors (angles as published in frame_id) */
+  if (!ignore_sectors_.empty()) {
+    for (size_t k = 0; k < node_count; ++k) {
+      const double angle = scan_msg.angle_min + k * scan_msg.angle_increment;
+      if (is_angle_ignored(angle)) {
+        scan_msg.ranges[k] = std::numeric_limits<float>::infinity();
+        scan_msg.intensities[k] = 0.0f;
+      }
+    }
+  }
+
   m_publisher->publish(scan_msg);
+}
+
+static double normalize_angle(double a)
+{
+  /* to [-pi, pi) */
+  a = std::fmod(a + M_PI, 2.0 * M_PI);
+  if (a < 0.0) {
+    a += 2.0 * M_PI;
+  }
+  return a - M_PI;
+}
+
+void rplidar_node::load_ignore_angles()
+{
+  /* Flat list of [start, end] pairs in degrees, measured counter-clockwise in
+   * frame_id (0 = +x / forward, 90 = +y / left). A sector runs from start to end
+   * counter-clockwise, so [170, -170] covers the 20 degrees behind the lidar. */
+  rcl_interfaces::msg::ParameterDescriptor desc;
+  desc.description =
+    "Angle sectors to blank out, flat list [start1, end1, start2, end2, ...] in degrees";
+  desc.dynamic_typing = true;  // allow both integer and double arrays from launch files
+  const auto value = this->declare_parameter(
+    "ignore_angles", rclcpp::ParameterValue(std::vector<double>{}), desc);
+
+  std::vector<double> deg;
+  switch (value.get_type()) {
+    case rclcpp::ParameterType::PARAMETER_DOUBLE_ARRAY:
+      deg = value.get<std::vector<double>>();
+      break;
+    case rclcpp::ParameterType::PARAMETER_INTEGER_ARRAY:
+      for (auto v : value.get<std::vector<int64_t>>()) {
+        deg.push_back(static_cast<double>(v));
+      }
+      break;
+    case rclcpp::ParameterType::PARAMETER_NOT_SET:
+      break;
+    default:
+      RCLCPP_ERROR(this->get_logger(), "'ignore_angles' must be a list of numbers, ignoring it");
+      return;
+  }
+
+  if (deg.size() % 2 != 0) {
+    RCLCPP_ERROR(
+      this->get_logger(),
+      "'ignore_angles' needs an even number of values ([start, end] pairs), got %zu - ignoring it",
+      deg.size());
+    return;
+  }
+
+  ignore_sectors_.clear();
+  for (size_t i = 0; i < deg.size(); i += 2) {
+    ignore_sectors_.emplace_back(
+      normalize_angle(deg_2_rad(deg[i])), normalize_angle(deg_2_rad(deg[i + 1])));
+    RCLCPP_INFO(
+      this->get_logger(), "Ignoring scan sector %.1f deg -> %.1f deg", deg[i], deg[i + 1]);
+  }
+}
+
+bool rplidar_node::is_angle_ignored(double angle_rad) const
+{
+  const double a = normalize_angle(angle_rad);
+  for (const auto & s : ignore_sectors_) {
+    if (s.first <= s.second) {
+      if (a >= s.first && a <= s.second) {
+        return true;
+      }
+    } else {  // sector wraps around +-180 deg
+      if (a >= s.first || a <= s.second) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 

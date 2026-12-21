@@ -42,6 +42,9 @@
 #include <visibility.h>
 
 #include <chrono>
+#include <cmath>
+#include <utility>
+#include <vector>
 
 #ifndef _countof
 #define _countof(_Array) (int)(sizeof(_Array) / sizeof(_Array[0]))
@@ -94,6 +97,8 @@ private:
   bool getRPLIDARDeviceInfo() const;
   bool checkRPLIDARHealth() const;
   bool set_scan_mode();
+  void load_ignore_angles();
+  bool is_angle_ignored(double angle_rad) const;
   void publish_loop();
   void start();
   void stop();
@@ -112,6 +117,9 @@ private:
   int m_angle_compensate_multiple;
   std::string scan_mode_;
   bool auto_standby_;
+  /* Angle sectors (rad, normalized to [-pi, pi)) whose ranges are blanked out,
+   * e.g. frame posts that are always visible to the lidar */
+  std::vector<std::pair<double, double>> ignore_sectors_;
   /* Publisher */
   LaserScanPub m_publisher;
   /* Services */
