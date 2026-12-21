@@ -1,0 +1,365 @@
+# Nav2 (ROS 2 Jazzy) fuer den Shoprover - AMCL mit fester Karte
+# rplidar_ros (/scan) + map_server/AMCL (map->odom) + hoverboard_ros2_control (odom->base_link)
+#
+#   ros2 launch nav2_bringup bringup_launch.py use_sim_time:=false slam:=False \
+#     params_file:=<diese Datei> map:=/home/shoprover/Shoprover/map/semcon.yaml
+#
+# Footprint 1,00 x 0,81 m (Rahmen 1,00 x 0,66, Raeder stehen seitlich ueber), base_link in der Mitte,
+# + footprint_padding 0.03 -> 1,06 x 0,87 m (1-m-Tuer: 6.5 cm Luft je Seite).
+# Controller: MPPI statt RPP (kann rueckwaerts + drehen, prueft den Footprint). Rueckfall: nav2_param.yaml
+# Following Server: Parameter in uwb_package/config/following.yaml.
+
+bt_navigator:
+  ros__parameters:
+    global_frame: map
+    robot_base_frame: base_link
+    odom_topic: /hoverboard_base_controller/odom
+    bt_loop_duration: 50                # 20 Hz statt 100 Hz
+    default_server_timeout: 100
+    wait_for_service_timeout: 1000
+    action_server_result_timeout: 900.0
+    transform_tolerance: 0.5
+    navigators: ["navigate_to_pose"]    # RViz-Goal und uwb_package nutzen nur das
+    navigate_to_pose:
+      plugin: "nav2_bt_navigator::NavigateToPoseNavigator"
+    error_code_names:
+      - compute_path_error_code
+      - follow_path_error_code
+
+controller_server:
+  ros__parameters:
+    enable_stamped_cmd_vel: true
+    odom_topic: /hoverboard_base_controller/odom
+    controller_frequency: 10.0
+    costmap_update_timeout: 0.30
+    min_x_velocity_threshold: 0.001
+    min_y_velocity_threshold: 0.5
+    min_theta_velocity_threshold: 0.001
+    failure_tolerance: 0.3
+    progress_checker_plugins: ["progress_checker"]
+    goal_checker_plugins: ["general_goal_checker"]
+    controller_plugins: ["FollowPath"]
+    use_realtime_priority: false
+
+    progress_checker:
+      plugin: "nav2_controller::SimpleProgressChecker"
+      required_movement_radius: 0.3
+      movement_time_allowance: 15.0
+    general_goal_checker:
+      plugin: "nav2_controller::SimpleGoalChecker"
+      stateful: True
+      xy_goal_tolerance: 0.25
+      yaw_goal_tolerance: 0.25
+    FollowPath:
+      plugin: "nav2_mppi_controller::MPPIController"
+      # --- Rechenaufwand, abgespeckt fuer Raspberry Pi 4 ---
+      time_steps: 30                    # 30 x 0.1 s = 3 s voraus (ca. 1.5 m bei 0.5 m/s)
+      model_dt: 0.1                     # = 1 / controller_frequency (10 Hz)
+      batch_size: 1000                  # Standard 2000; bei "missed its desired rate" -> 750
+      iteration_count: 1
+      prune_distance: 1.7               # >= Vorausschau (1.5 m)
+      transform_tolerance: 0.5          # verspaetetes map->odom bricht die Fahrt nicht ab
+      visualize: false                  # true zum Debuggen in RViz (/trajectories), kostet CPU
+      regenerate_noises: true
+      temperature: 0.3
+      gamma: 0.015
+      # --- Fahrzeug: Differentialantrieb, passend zum velocity_smoother ---
+      motion_model: "DiffDrive"
+      vx_max: 0.5
+      vx_min: -0.2                      # rueckwaerts erlaubt (Rangieren)
+      vy_max: 0.0
+      wz_max: 0.5                       # langsamer drehen (ca. 29 Grad/s), nicht unter ~0.4 (Hoverboard dreht sonst evtl. nicht)
+      ax_max: 0.5
+      ax_min: -0.8
+      az_max: 0.6
+      vx_std: 0.2
+      vy_std: 0.0
+      wz_std: 0.3                       # 0.4 -> zittert vor Tueren (dreht hin und her), 0.3 ruhiger
+      critics: ["ConstraintCritic", "CostCritic", "GoalCritic", "GoalAngleCritic",
+                "PathAlignCritic", "PathFollowCritic", "PathAngleCritic", "PreferForwardCritic"]
+      ConstraintCritic:
+        enabled: true
+        cost_power: 1
+        cost_weight: 4.0
+      CostCritic:
+        enabled: true
+        cost_power: 1
+        cost_weight: 2.0                # 3.81 -> blieb vor engen Stellen stehen, 2.0 im Test ok
+        critical_cost: 300.0
+        near_collision_cost: 254        # 253 = inscribed: bei Footprint-Pruefung lag die Kante in Tuer/Gang
+                                        # immer im Saum -> Strafe 300 je Punkt, drehte weg statt durchzufahren
+        consider_footprint: true        # echtes Rechteck pruefen (braucht lokale inflation >= 0.69 m)
+        collision_cost: 1000000.0
+        near_goal_distance: 1.0
+        trajectory_point_step: 1        # jeden Punkt pruefen: bei 2 bewegte sich die Ecke beim Drehen ~10 cm ungeprueft
+      GoalCritic:
+        enabled: true
+        cost_power: 1
+        cost_weight: 5.0
+        threshold_to_consider: 1.4
+      GoalAngleCritic:
+        enabled: true
+        cost_power: 1
+        cost_weight: 3.0
+        threshold_to_consider: 0.5
+      PathAlignCritic:
+        enabled: true
+        cost_power: 1
+        cost_weight: 14.0
+        max_path_occupancy_ratio: 0.15  # 0.05 -> in der Tuer liegt der Pfad im Saum, Critic schaltete sich ab
+        trajectory_point_step: 4
+        threshold_to_consider: 0.5
+        offset_from_furthest: 20
+        use_path_orientations: false
+      PathFollowCritic:
+        enabled: true
+        cost_power: 1
+        cost_weight: 10.0               # 5.0 -> kroch mit ca. 0.05 m/s, 10.0 im Test ok
+        offset_from_furthest: 5
+        threshold_to_consider: 1.4
+      PathAngleCritic:
+        enabled: true
+        cost_power: 1
+        cost_weight: 2.0
+        offset_from_furthest: 4
+        threshold_to_consider: 0.5
+        max_angle_to_furthest: 1.0
+        mode: 0                         # Vorwaerts bevorzugt
+      PreferForwardCritic:
+        enabled: true
+        cost_power: 1
+        cost_weight: 5.0                # hoeher = noch ungerner rueckwaerts
+        threshold_to_consider: 0.5
+
+local_costmap:
+  local_costmap:
+    ros__parameters:
+      update_frequency: 5.0
+      publish_frequency: 1.0
+      transform_tolerance: 0.5
+      global_frame: odom
+      robot_base_frame: base_link
+      rolling_window: true
+      width: 4
+      height: 4
+      resolution: 0.025                 # 160 x 160 Zellen: Footprint-Pruefung genauer (1-m-Tuer: 6.5 cm Luft)
+      footprint: "[[0.50, 0.405], [0.50, -0.405], [-0.50, -0.405], [-0.50, 0.405]]"
+      footprint_padding: 0.03
+      plugins: ["obstacle_layer", "inflation_layer"]
+      obstacle_layer:
+        plugin: "nav2_costmap_2d::ObstacleLayer"
+        enabled: True
+        observation_sources: scan
+        scan:
+          topic: /scan
+          data_type: "LaserScan"
+          max_obstacle_height: 2.0
+          clearing: True
+          marking: True
+          raytrace_max_range: 3.0
+          raytrace_min_range: 0.0
+          obstacle_max_range: 2.5
+          obstacle_min_range: 0.0
+      inflation_layer:
+        plugin: "nav2_costmap_2d::InflationLayer"
+        cost_scaling_factor: 10.0       # steiler Saum: enge Stellen billiger (3.0 -> blieb stehen)
+        inflation_radius: 0.80          # lokal kleiner als global, sonst bremst RPP im ganzen Gang
+      always_send_full_costmap: False   # nur Aenderungen senden
+
+global_costmap:
+  global_costmap:
+    ros__parameters:
+      update_frequency: 1.0
+      publish_frequency: 1.0            # uwb_publisher (hybrid) liest /global_costmap/costmap
+      transform_tolerance: 0.5
+      global_frame: map
+      robot_base_frame: base_link
+      footprint: "[[0.50, 0.405], [0.50, -0.405], [-0.50, -0.405], [-0.50, 0.405]]"
+      footprint_padding: 0.03
+      resolution: 0.05
+      track_unknown_space: true
+      plugins: ["static_layer", "obstacle_layer", "inflation_layer"]
+      static_layer:
+        plugin: "nav2_costmap_2d::StaticLayer"
+        map_subscribe_transient_local: True
+      obstacle_layer:
+        plugin: "nav2_costmap_2d::ObstacleLayer"
+        enabled: True
+        observation_sources: scan
+        scan:
+          topic: /scan
+          data_type: "LaserScan"
+          max_obstacle_height: 2.0
+          clearing: True
+          marking: True
+          raytrace_max_range: 3.0
+          raytrace_min_range: 0.0
+          obstacle_max_range: 2.5
+          obstacle_min_range: 0.0
+      inflation_layer:
+        plugin: "nav2_costmap_2d::InflationLayer"
+        cost_scaling_factor: 2.5        # flacher Abfall -> Pfad mittig im Gang
+        inflation_radius: 1.0           # >= halbe Gangbreite, Saeume beider Waende ueberlappen
+      always_send_full_costmap: True    # muss True bleiben: uwb_publisher liest nur dieses Topic, nicht costmap_updates
+
+planner_server:
+  ros__parameters:
+    expected_planner_frequency: 1.0
+    planner_plugins: ["GridBased"]
+    costmap_update_timeout: 1.0
+    GridBased:
+      plugin: "nav2_smac_planner::SmacPlanner2D"
+      tolerance: 1.0
+      downsample_costmap: false         # plant auf 0.05-m-Raster, sonst ist eine 1-m-Tuer evtl. "zu"
+      downsampling_factor: 1
+      allow_unknown: true
+      max_iterations: 1000000
+      max_on_approach_iterations: 1000
+      max_planning_time: 1.0
+      cost_travel_multiplier: 3.0       # meidet den Saum staerker, Pfad mittiger
+      use_final_approach_orientation: false
+      smoother:
+        max_iterations: 1000
+        w_smooth: 0.3
+        w_data: 0.2
+        tolerance: 1.0e-10
+
+behavior_server:
+  ros__parameters:
+    enable_stamped_cmd_vel: true
+    local_costmap_topic: local_costmap/costmap_raw
+    global_costmap_topic: global_costmap/costmap_raw
+    local_footprint_topic: local_costmap/published_footprint
+    global_footprint_topic: global_costmap/published_footprint
+    cycle_frequency: 10.0
+    behavior_plugins: ["spin", "backup", "wait"]   # mehr nutzen Standard-BT und follow_tag.xml nicht
+    spin:
+      plugin: "nav2_behaviors::Spin"
+    backup:
+      plugin: "nav2_behaviors::BackUp"
+    wait:
+      plugin: "nav2_behaviors::Wait"
+    local_frame: odom
+    global_frame: map
+    robot_base_frame: base_link
+    transform_tolerance: 0.5
+    simulate_ahead_time: 2.0
+    max_rotational_vel: 0.8
+    min_rotational_vel: 0.4
+    rotational_acc_lim: 1.0
+
+velocity_smoother:
+  ros__parameters:
+    enable_stamped_cmd_vel: true
+    smoothing_frequency: 20.0
+    scale_velocities: False
+    feedback: "OPEN_LOOP"
+    max_velocity: [0.5, 0.0, 0.5]       # 3. Wert = Drehen, passend zu MPPI wz_max
+    min_velocity: [-0.2, 0.0, -0.5]
+    max_accel: [0.5, 0.0, 0.6]
+    max_decel: [-0.8, 0.0, -0.8]
+    odom_topic: /hoverboard_base_controller/odom
+    odom_duration: 0.1
+    deadband_velocity: [0.0, 0.0, 0.0]
+    velocity_timeout: 1.0
+
+collision_monitor:
+  ros__parameters:
+    enable_stamped_cmd_vel: true
+    base_frame_id: "base_link"
+    odom_frame_id: "odom"
+    cmd_vel_in_topic: "cmd_vel_smoothed"
+    cmd_vel_out_topic: "cmd_vel"
+    state_topic: "collision_monitor_state"
+    transform_tolerance: 0.5
+    source_timeout: 1.0
+    base_shift_correction: True
+    stop_pub_timeout: 2.0
+    polygons: ["FootprintApproach"]
+    FootprintApproach:
+      type: "polygon"
+      action_type: "approach"
+      footprint_topic: "/local_costmap/published_footprint"
+      time_before_collision: 1.0
+      simulation_time_step: 0.1
+      min_points: 6
+      visualize: False
+      enabled: True
+    observation_sources: ["scan"]
+    scan:
+      type: "scan"
+      topic: "/scan"
+      min_height: 0.0
+      max_height: 2.0
+      enabled: True
+
+# --- Ungenutzt, aber von bringup_launch.py trotzdem gestartet: nur das Noetigste ---
+smoother_server:
+  ros__parameters:
+    smoother_plugins: ["simple_smoother"]
+    simple_smoother:
+      plugin: "nav2_smoother::SimpleSmoother"
+
+waypoint_follower:
+  ros__parameters:
+    loop_rate: 1
+    waypoint_task_executor_plugin: "wait_at_waypoint"
+    wait_at_waypoint:
+      plugin: "nav2_waypoint_follower::WaitAtWaypoint"
+
+docking_server:                         # ohne dock_plugins schlaegt der Start fehl -> Nav2 startet nicht
+  ros__parameters:
+    enable_stamped_cmd_vel: true
+    controller_frequency: 10.0
+    base_frame: "base_link"
+    fixed_frame: "odom"
+    dock_plugins: ["simple_charging_dock"]
+    simple_charging_dock:
+      plugin: "opennav_docking::SimpleChargingDock"
+
+# --- Lokalisierung (slam_toolbox darf dabei NICHT laufen) ---
+map_server:
+  ros__parameters:
+    yaml_filename: "/home/shoprover/Shoprover/map/semcon.yaml"   # wird von map:= ueberschrieben
+    topic_name: "map"
+    frame_id: "map"
+
+amcl:
+  ros__parameters:
+    global_frame_id: "map"
+    odom_frame_id: "odom"
+    base_frame_id: "base_link"
+    scan_topic: "/scan"
+    map_topic: "map"
+    robot_model_type: "nav2_amcl::DifferentialMotionModel"
+    laser_model_type: "likelihood_field"
+    tf_broadcast: true
+    transform_tolerance: 0.5
+    min_particles: 300
+    max_particles: 1000
+    pf_err: 0.05
+    pf_z: 0.99
+    resample_interval: 1
+    recovery_alpha_fast: 0.0
+    recovery_alpha_slow: 0.0
+    update_min_d: 0.2
+    update_min_a: 0.2
+    alpha1: 0.2
+    alpha2: 0.2
+    alpha3: 0.2
+    alpha4: 0.2
+    laser_min_range: -1.0
+    laser_max_range: 12.0
+    max_beams: 40
+    z_hit: 0.5
+    z_rand: 0.5
+    z_max: 0.05
+    z_short: 0.05
+    sigma_hit: 0.2
+    lambda_short: 0.1
+    laser_likelihood_max_dist: 2.0
+    do_beamskip: false
+    set_initial_pose: true
+    initial_pose: {x: 0.0, y: 0.0, z: 0.0, yaw: 0.0}
+    save_pose_rate: 0.5
+    first_map_only: false
